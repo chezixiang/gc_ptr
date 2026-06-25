@@ -263,19 +263,13 @@ private:
             ctx.all_ptrs.erase(addr);
         }
 
-        std::vector<ControlBlock*> to_delete;
         for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
-                continue;
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
             if (cb->destroy_ctx)
                 cb->destroy_ctx(cb->deleter_ctx);
-            to_delete.push_back(cb);
         }
-        for (auto* cb : to_delete) {
+        for (auto* cb : garbage) {
             delete cb;
         }
     }
@@ -596,11 +590,11 @@ private:
                 ptr_ = nullptr;
                 return;
             }
+            GcPtrBase::unregister_gc_object(cb_->object);
             if (cb_->invoke_deleter)
                 cb_->invoke_deleter(cb_->object, cb_->deleter_ctx);
             if (cb_->destroy_ctx)
                 cb_->destroy_ctx(cb_->deleter_ctx);
-            GcPtrBase::unregister_gc_object(cb_->object);
             delete cb_;
             cb_ = nullptr;
             ptr_ = nullptr;

@@ -1616,6 +1616,111 @@ TEST_F(GcPtrTest, Should_CollectGarbageWithNoDestroyContext) {
     EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
 }
 
+struct SharedInCycle {
+    static std::atomic<int> counter;
+    int value;
+    SharedInCycle() : value(0) { counter++; }
+    ~SharedInCycle() { counter--; }
+};
+std::atomic<int> SharedInCycle::counter{0};
+
+struct CycleNodeWithShared {
+    static std::atomic<int> counter;
+    GcPtr<CycleNodeWithShared> next;
+    GcPtr<SharedInCycle> shared;
+    CycleNodeWithShared() { counter++; }
+    ~CycleNodeWithShared() { counter--; }
+};
+std::atomic<int> CycleNodeWithShared::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectSharedObjectInCyclicReference) {
+    SharedInCycle::counter = 0;
+    CycleNodeWithShared::counter = 0;
+
+    {
+        auto shared_obj = make_gc<SharedInCycle>();
+        auto node1 = make_gc<CycleNodeWithShared>();
+        auto node2 = make_gc<CycleNodeWithShared>();
+        node1->shared = shared_obj;
+        node2->shared = shared_obj;
+        node1->next = node2;
+        node2->next = node1;
+
+        EXPECT_EQ(SharedInCycle::counter, 1);
+        EXPECT_EQ(CycleNodeWithShared::counter, 2);
+        EXPECT_EQ(GcPtrBase::count_references(shared_obj.get()), 3);
+    }
+
+    EXPECT_GT(SharedInCycle::counter + CycleNodeWithShared::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+
+    GcPtrBase::collect();
+
+    EXPECT_EQ(SharedInCycle::counter, 0);
+    EXPECT_EQ(CycleNodeWithShared::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Should_CollectSharedObjectWithHigherRefCountInGc) {
+    std::atomic<int> shared_deleted{0};
+    std::atomic<int> node_a_deleted{0};
+    std::atomic<int> node_b_deleted{0};
+
+    struct SharedObj { int id; };
+    struct NodeObj { int id; };
+
+    auto* shared_raw = new SharedObj{0};
+    auto* node_a_raw = new NodeObj{1};
+    auto* node_b_raw = new NodeObj{2};
+
+    auto* shared_cb = new ControlBlock(
+        shared_raw, sizeof(SharedObj),
+        [](void* obj, void* ctx) {
+            auto* cnt = static_cast<std::atomic<int>*>(ctx);
+            (*cnt)++;
+            delete static_cast<SharedObj*>(obj);
+        },
+        &shared_deleted, nullptr);
+
+    auto* node_a_cb = new ControlBlock(
+        node_a_raw, sizeof(NodeObj),
+        [](void* obj, void* ctx) {
+            auto* cnt = static_cast<std::atomic<int>*>(ctx);
+            (*cnt)++;
+            delete static_cast<NodeObj*>(obj);
+        },
+        &node_a_deleted, nullptr);
+
+    auto* node_b_cb = new ControlBlock(
+        node_b_raw, sizeof(NodeObj),
+        [](void* obj, void* ctx) {
+            auto* cnt = static_cast<std::atomic<int>*>(ctx);
+            (*cnt)++;
+            delete static_cast<NodeObj*>(obj);
+        },
+        &node_b_deleted, nullptr);
+
+    shared_cb->ref_count.store(3, std::memory_order_relaxed);
+    node_a_cb->ref_count.store(1, std::memory_order_relaxed);
+    node_b_cb->ref_count.store(1, std::memory_order_relaxed);
+
+    GcPtrBase::register_gc_object(shared_raw, sizeof(SharedObj), shared_cb);
+    GcPtrBase::register_gc_object(node_a_raw, sizeof(NodeObj), node_a_cb);
+    GcPtrBase::register_gc_object(node_b_raw, sizeof(NodeObj), node_b_cb);
+
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+    EXPECT_EQ(shared_deleted, 0);
+    EXPECT_EQ(node_a_deleted, 0);
+    EXPECT_EQ(node_b_deleted, 0);
+
+    GcPtrBase::collect();
+
+    EXPECT_EQ(shared_deleted, 1);
+    EXPECT_EQ(node_a_deleted, 1);
+    EXPECT_EQ(node_b_deleted, 1);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
 TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     int* raw = new int(99);
     ControlBlock* cb = new ControlBlock(
