@@ -1637,6 +1637,108 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_NotCrash_ReleaseWithSharedReference) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        GcPtr<Counted> ptr2(ptr1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+        Counted* raw = ptr1.release();
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 1);
+        EXPECT_FALSE(ptr1);
+        EXPECT_TRUE(ptr2);
+        EXPECT_EQ(ptr2->value, 42);
+
+        ptr2.reset();
+        EXPECT_EQ(Counted::counter, 0);
+
+        (void)raw;
+    }
+    EXPECT_EQ(Counted::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Should_ReleaseOnlyWhenLastReference) {
+    Counted::counter = 0;
+    {
+        auto ptr = make_gc<Counted>(100);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+
+        Counted* raw = ptr.release();
+        EXPECT_FALSE(ptr);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+        delete raw;
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+struct ThrowingDeleterInt {
+    static int throw_on_construction;
+    ThrowingDeleterInt() {
+        if (throw_on_construction > 0) {
+            throw_on_construction--;
+            throw std::bad_alloc();
+        }
+    }
+    void operator()(int* p) const { delete p; }
+};
+int ThrowingDeleterInt::throw_on_construction = 0;
+
+TEST_F(GcPtrTest, Should_PreserveOldObjectWhenResetWithDeleterThrows) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 1);
+
+    GcPtr<Counted> ptr2(ptr);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 2);
+
+    int* new_raw = new int(999);
+    ThrowingDeleterInt::throw_on_construction = 1;
+
+    GcPtr<int> int_ptr(make_gc<int>(123));
+    int old_refs_before = GcPtrBase::count_references(int_ptr.get());
+    EXPECT_GT(old_refs_before, 0);
+
+    EXPECT_THROW({
+        int_ptr.reset_with_deleter(new_raw, ThrowingDeleterInt(), sizeof(int));
+    }, std::bad_alloc);
+
+    delete new_raw;
+
+    EXPECT_TRUE(int_ptr);
+    EXPECT_EQ(*int_ptr, 123);
+    EXPECT_EQ(GcPtrBase::count_references(int_ptr.get()), old_refs_before);
+
+    ptr2.reset();
+    EXPECT_EQ(Counted::counter, 1);
+}
+
+TEST_F(GcPtrTest, Should_StrongExceptionSafetyResetWithDeleterLastRef) {
+    auto ptr = make_gc<int>(42);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 1);
+
+    int* new_raw = new int(999);
+    ThrowingDeleterInt::throw_on_construction = 1;
+
+    EXPECT_THROW({
+        ptr.reset_with_deleter(new_raw, ThrowingDeleterInt(), sizeof(int));
+    }, std::bad_alloc);
+
+    delete new_raw;
+
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(*ptr, 42);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 1);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
