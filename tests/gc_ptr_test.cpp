@@ -1637,6 +1637,81 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+struct MultiIncomingEdgeNode {
+    static std::atomic<int> counter;
+    int id;
+    GcPtr<MultiIncomingEdgeNode> ref1;
+    GcPtr<MultiIncomingEdgeNode> ref2;
+    GcPtr<MultiIncomingEdgeNode> ref3;
+    MultiIncomingEdgeNode(int i = 0) : id(i) { counter++; }
+    ~MultiIncomingEdgeNode() { counter--; }
+};
+std::atomic<int> MultiIncomingEdgeNode::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectCycleWithMultipleIncomingEdges) {
+    MultiIncomingEdgeNode::counter = 0;
+    {
+        auto a = make_gc<MultiIncomingEdgeNode>(1);
+        auto b = make_gc<MultiIncomingEdgeNode>(2);
+        auto c = make_gc<MultiIncomingEdgeNode>(3);
+        EXPECT_EQ(MultiIncomingEdgeNode::counter, 3);
+
+        a->ref1 = b;
+        a->ref2 = c;
+        b->ref1 = a;
+        c->ref1 = a;
+
+        EXPECT_GE(GcPtrBase::count_references(a.get()), 2);
+    }
+    EXPECT_GT(MultiIncomingEdgeNode::counter, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(MultiIncomingEdgeNode::counter, 0);
+}
+
+struct ThrowingMoveDeleter {
+    static bool should_throw;
+    bool active;
+    ThrowingMoveDeleter() : active(true) {}
+    ThrowingMoveDeleter(const ThrowingMoveDeleter&) : active(true) {}
+    ThrowingMoveDeleter(ThrowingMoveDeleter&& other) : active(other.active) {
+        if (should_throw)
+            throw std::runtime_error("move throw");
+        other.active = false;
+    }
+    ThrowingMoveDeleter& operator=(const ThrowingMoveDeleter&) { return *this; }
+    ThrowingMoveDeleter& operator=(ThrowingMoveDeleter&&) { return *this; }
+    void operator()(Counted* p) const { delete p; }
+};
+bool ThrowingMoveDeleter::should_throw = false;
+
+TEST_F(GcPtrTest, Should_PreserveOldObjectOnResetAllocationFailure) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(42);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 42);
+
+    Counted* new_raw = new Counted(99);
+    ThrowingMoveDeleter::should_throw = false;
+    ThrowingMoveDeleter deleter;
+
+    ThrowingMoveDeleter::should_throw = true;
+    bool caught = false;
+    try {
+        ptr.reset_with_deleter(new_raw, std::move(deleter), sizeof(Counted));
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    ThrowingMoveDeleter::should_throw = false;
+
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 42);
+    EXPECT_EQ(Counted::counter, 2);
+
+    delete new_raw;
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
