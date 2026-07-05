@@ -241,26 +241,10 @@ private:
         }
 
         std::vector<ControlBlock*> garbage;
-        for (auto it = ctx.gc_objects.begin(); it != ctx.gc_objects.end();) {
-            if (marked.count(it->first) == 0) {
-                garbage.push_back(it->second);
-                it = ctx.gc_objects.erase(it);
-                ctx.ranges_dirty = true;
-            } else {
-                ++it;
+        for (const auto& [addr, cb] : ctx.gc_objects) {
+            if (marked.count(addr) == 0) {
+                garbage.push_back(cb);
             }
-        }
-
-        std::set<ControlBlock*> garbage_set(garbage.begin(), garbage.end());
-        std::vector<const void*> orphaned_ptrs;
-        for (const auto& [gcptr_addr, cb] : ctx.all_ptrs) {
-            if (!cb || garbage_set.count(cb) ||
-                ctx.gc_objects.find(cb->object) == ctx.gc_objects.end()) {
-                orphaned_ptrs.push_back(gcptr_addr);
-            }
-        }
-        for (auto* addr : orphaned_ptrs) {
-            ctx.all_ptrs.erase(addr);
         }
 
         std::vector<ControlBlock*> to_delete;
@@ -269,12 +253,26 @@ private:
             if (!cb->ref_count.compare_exchange_strong(expected, 0,
                     std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
+            ctx.gc_objects.erase(cb->object);
+            ctx.ranges_dirty = true;
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
             if (cb->destroy_ctx)
                 cb->destroy_ctx(cb->deleter_ctx);
             to_delete.push_back(cb);
         }
+
+        std::set<ControlBlock*> deleted_set(to_delete.begin(), to_delete.end());
+        std::vector<const void*> orphaned_ptrs;
+        for (const auto& [gcptr_addr, cb] : ctx.all_ptrs) {
+            if (!cb || deleted_set.count(cb)) {
+                orphaned_ptrs.push_back(gcptr_addr);
+            }
+        }
+        for (auto* addr : orphaned_ptrs) {
+            ctx.all_ptrs.erase(addr);
+        }
+
         for (auto* cb : to_delete) {
             delete cb;
         }
