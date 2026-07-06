@@ -1637,6 +1637,152 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+struct NodeMultiRef {
+    static std::atomic<int> counter;
+    GcPtr<NodeMultiRef> ref1;
+    GcPtr<NodeMultiRef> ref2;
+    NodeMultiRef() { counter++; }
+    ~NodeMultiRef() { counter--; }
+};
+std::atomic<int> NodeMultiRef::counter{0};
+
+struct DiamondNode {
+    static std::atomic<int> counter;
+    GcPtr<DiamondNode> left;
+    GcPtr<DiamondNode> right;
+    DiamondNode() { counter++; }
+    ~DiamondNode() { counter--; }
+};
+std::atomic<int> DiamondNode::counter{0};
+
+struct ThrowingDeleterForTest {
+    static std::atomic<int> alive_count;
+    ThrowingDeleterForTest() { alive_count++; }
+    ThrowingDeleterForTest(const ThrowingDeleterForTest&) { alive_count++; }
+    ThrowingDeleterForTest(ThrowingDeleterForTest&&) { alive_count++; }
+    ~ThrowingDeleterForTest() { alive_count--; }
+    void operator()(int* p) const { delete p; }
+};
+std::atomic<int> ThrowingDeleterForTest::alive_count{0};
+
+TEST_F(GcPtrTest, Should_ThrowOnReleaseWithMultipleOwners) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        GcPtr<Counted> ptr2 = ptr1;
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+        EXPECT_THROW(
+            (void)ptr1.release(),
+            std::runtime_error
+        );
+
+        EXPECT_TRUE(ptr1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_CollectComplexCyclicReferences) {
+    NodeMultiRef::counter = 0;
+    {
+        auto a = make_gc<NodeMultiRef>();
+        auto b = make_gc<NodeMultiRef>();
+        auto c = make_gc<NodeMultiRef>();
+        EXPECT_EQ(NodeMultiRef::counter, 3);
+
+        a->ref1 = b;
+        a->ref2 = c;
+        b->ref1 = a;
+        c->ref1 = a;
+
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+    }
+
+    EXPECT_GT(NodeMultiRef::counter, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(NodeMultiRef::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Should_CollectDiamondShapedCycle) {
+    DiamondNode::counter = 0;
+
+    {
+        auto a = make_gc<DiamondNode>();
+        auto b = make_gc<DiamondNode>();
+        auto c = make_gc<DiamondNode>();
+        auto d = make_gc<DiamondNode>();
+        EXPECT_EQ(DiamondNode::counter, 4);
+
+        a->left = b;
+        a->right = c;
+        b->right = d;
+        c->left = d;
+        d->left = a;
+
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 4u);
+    }
+
+    EXPECT_GT(DiamondNode::counter, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(DiamondNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Should_ResetWithDeleterNoLeakOnSuccess) {
+    ThrowingDeleterForTest::alive_count = 0;
+    {
+        GcPtr<int> ptr;
+        int* raw = new int(42);
+        ptr.reset_with_deleter(raw, ThrowingDeleterForTest(), sizeof(int));
+        EXPECT_EQ(ThrowingDeleterForTest::alive_count, 1);
+        EXPECT_EQ(*ptr, 42);
+    }
+    EXPECT_EQ(ThrowingDeleterForTest::alive_count, 0);
+}
+
+struct ThrowInCtorForTest {
+    static bool should_throw;
+    ThrowInCtorForTest() {
+        if (should_throw) {
+            throw std::runtime_error("constructor failed");
+        }
+    }
+};
+bool ThrowInCtorForTest::should_throw = false;
+
+TEST_F(GcPtrTest, Should_NotLeaveDanglingAllPtrsOnConstructorException) {
+    auto gc_count_before = GcPtrBase::gc_object_count();
+
+    ThrowInCtorForTest::should_throw = true;
+    EXPECT_THROW(
+        (GcPtr<ThrowInCtorForTest>(std::in_place)),
+        std::runtime_error
+    );
+    ThrowInCtorForTest::should_throw = false;
+
+    auto gc_count_after = GcPtrBase::gc_object_count();
+    EXPECT_EQ(gc_count_before, gc_count_after);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Should_NotCrashOnDoubleRegistrationConstructorException) {
+    int* raw = new int(42);
+    {
+        GcPtr<int> ptr1(raw);
+        EXPECT_THROW(
+            (GcPtr<int>(raw)),
+            std::runtime_error
+        );
+    }
+    GcPtrBase::collect();
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
