@@ -169,6 +169,35 @@ TEST_F(GcPtrTest, Should_HandleCyclicReferences) {
     EXPECT_EQ(Node::counter, 0);
 }
 
+struct MultiRefCycleNode {
+    static std::atomic<int> counter;
+    GcPtr<MultiRefCycleNode> ref1;
+    GcPtr<MultiRefCycleNode> ref2;
+    MultiRefCycleNode() { counter++; }
+    ~MultiRefCycleNode() { counter--; }
+};
+std::atomic<int> MultiRefCycleNode::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectComplexCycleWithMultipleInnerPointers) {
+    MultiRefCycleNode::counter = 0;
+    {
+        auto a = make_gc<MultiRefCycleNode>();
+        auto b = make_gc<MultiRefCycleNode>();
+        auto c = make_gc<MultiRefCycleNode>();
+        a->ref1 = b;
+        a->ref2 = c;
+        b->ref1 = a;
+        c->ref1 = a;
+        EXPECT_EQ(MultiRefCycleNode::counter, 3);
+        EXPECT_GE(GcPtrBase::count_references(a.get()), 2);
+    }
+    EXPECT_GT(MultiRefCycleNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+    GcPtrBase::collect();
+    EXPECT_EQ(MultiRefCycleNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
 struct Complex {
     static std::atomic<int> counter;
     int data;
