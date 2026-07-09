@@ -1551,6 +1551,61 @@ TEST_F(GcPtrTest, Should_ScanInnerGcPtrsDuringMarkReachable) {
     EXPECT_EQ(Node::counter, 0);
 }
 
+struct MultiRefNode {
+    static std::atomic<int> counter;
+    GcPtr<MultiRefNode> ref1;
+    GcPtr<MultiRefNode> ref2;
+    GcPtr<MultiRefNode> back;
+    MultiRefNode() { counter++; }
+    ~MultiRefNode() { counter--; }
+};
+std::atomic<int> MultiRefNode::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectCycleWithMultipleInternalReferences) {
+    MultiRefNode::counter = 0;
+    {
+        auto a = make_gc<MultiRefNode>();
+        auto b = make_gc<MultiRefNode>();
+        a->ref1 = b;
+        a->ref2 = b;
+        b->back = a;
+        EXPECT_EQ(MultiRefNode::counter, 2);
+    }
+    EXPECT_GT(MultiRefNode::counter, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(MultiRefNode::counter, 0);
+}
+
+struct ThreeRefNode {
+    static std::atomic<int> counter;
+    GcPtr<ThreeRefNode> ptr1;
+    GcPtr<ThreeRefNode> ptr2;
+    GcPtr<ThreeRefNode> ptr3;
+    ThreeRefNode() { counter++; }
+    ~ThreeRefNode() { counter--; }
+};
+std::atomic<int> ThreeRefNode::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectCycleWithEmbeddedMultiRef) {
+    ThreeRefNode::counter = 0;
+    {
+        auto center = make_gc<ThreeRefNode>();
+        auto a = make_gc<ThreeRefNode>();
+        auto b = make_gc<ThreeRefNode>();
+        auto c = make_gc<ThreeRefNode>();
+        center->ptr1 = a;
+        center->ptr2 = b;
+        center->ptr3 = c;
+        a->ptr1 = center;
+        b->ptr1 = center;
+        c->ptr1 = center;
+        EXPECT_EQ(ThreeRefNode::counter, 4);
+    }
+    EXPECT_GT(ThreeRefNode::counter, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(ThreeRefNode::counter, 0);
+}
+
 TEST_F(GcPtrTest, Should_CallDestroyContextThroughCollectCore) {
     std::atomic<int> ctx_destroyed{0};
 

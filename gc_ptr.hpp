@@ -265,10 +265,9 @@ private:
 
         std::vector<ControlBlock*> to_delete;
         for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
+            if (cb->ref_count.load(std::memory_order_acquire) == 0)
                 continue;
+            cb->ref_count.store(0, std::memory_order_release);
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
             if (cb->destroy_ctx)
