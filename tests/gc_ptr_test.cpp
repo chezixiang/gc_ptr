@@ -169,6 +169,40 @@ TEST_F(GcPtrTest, Should_HandleCyclicReferences) {
     EXPECT_EQ(Node::counter, 0);
 }
 
+struct TriangleNode {
+    static std::atomic<int> counter;
+    int id;
+    GcPtr<TriangleNode> ptr1;
+    GcPtr<TriangleNode> ptr2;
+    TriangleNode() : id(0) { counter++; }
+    explicit TriangleNode(int i) : id(i) { counter++; }
+    ~TriangleNode() { counter--; }
+};
+std::atomic<int> TriangleNode::counter{0};
+
+TEST_F(GcPtrTest, Should_HandleMultiEntryCyclicReferences) {
+    TriangleNode::counter = 0;
+    {
+        auto a = make_gc<TriangleNode>(1);
+        auto b = make_gc<TriangleNode>(2);
+        auto c = make_gc<TriangleNode>(3);
+
+        a->ptr1 = b;
+        a->ptr2 = c;
+        b->ptr1 = a;
+        b->ptr2 = c;
+        c->ptr1 = a;
+        c->ptr2 = b;
+
+        EXPECT_EQ(TriangleNode::counter, 3);
+    }
+    EXPECT_GT(TriangleNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+    GcPtrBase::collect();
+    EXPECT_EQ(TriangleNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
 struct Complex {
     static std::atomic<int> counter;
     int data;

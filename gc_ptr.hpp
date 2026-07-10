@@ -265,17 +265,15 @@ private:
 
         std::vector<ControlBlock*> to_delete;
         for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
+            if (cb->ref_count.exchange(0, std::memory_order_acq_rel) == 0)
                 continue;
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
-            if (cb->destroy_ctx)
-                cb->destroy_ctx(cb->deleter_ctx);
             to_delete.push_back(cb);
         }
         for (auto* cb : to_delete) {
+            if (cb->destroy_ctx)
+                cb->destroy_ctx(cb->deleter_ctx);
             delete cb;
         }
     }
