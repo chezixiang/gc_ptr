@@ -1637,6 +1637,82 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_NotCorruptOtherReferencesWhenReleaseCalled) {
+    Counted::counter = 0;
+    {
+        auto p1 = make_gc<Counted>(42);
+        GcPtr<Counted> p2(p1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+
+        Counted* raw = p1.release();
+        EXPECT_FALSE(p1);
+        EXPECT_TRUE(p2);
+        EXPECT_EQ(p2->value, 42);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p2.get()), 1);
+        EXPECT_EQ(raw, p2.get());
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_HandleReleaseWithMultipleReferences) {
+    Counted::counter = 0;
+    {
+        auto root = make_gc<Counted>(1);
+        GcPtr<Counted> copy1(root);
+        GcPtr<Counted> copy2(root);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(root.get()), 3);
+
+        Counted* raw = copy1.release();
+        EXPECT_FALSE(copy1);
+        EXPECT_TRUE(root);
+        EXPECT_TRUE(copy2);
+        EXPECT_EQ(GcPtrBase::count_references(root.get()), 2);
+        EXPECT_EQ(root->value, 1);
+        EXPECT_EQ(copy2->value, 1);
+        EXPECT_EQ(raw, root.get());
+
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_TRUE(root);
+        EXPECT_TRUE(copy2);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_NotDoubleFreeAfterReleaseWithMultipleRefs) {
+    Counted::counter = 0;
+    {
+        auto p1 = make_gc<Counted>(100);
+        {
+            GcPtr<Counted> p2(p1);
+            Counted* raw = p1.release();
+            EXPECT_FALSE(p1);
+            EXPECT_TRUE(p2);
+            EXPECT_EQ(p2->value, 100);
+            EXPECT_EQ(raw, p2.get());
+        }
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_ReleaseObjectOwnershipWhenLastReference) {
+    Counted::counter = 0;
+    {
+        auto ptr = make_gc<Counted>(42);
+        EXPECT_EQ(Counted::counter, 1);
+        Counted* raw = ptr.release();
+        EXPECT_FALSE(ptr);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(raw->value, 42);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+        delete raw;
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
