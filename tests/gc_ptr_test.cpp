@@ -169,6 +169,36 @@ TEST_F(GcPtrTest, Should_HandleCyclicReferences) {
     EXPECT_EQ(Node::counter, 0);
 }
 
+struct FanInNode {
+    static std::atomic<int> counter;
+    int id;
+    GcPtr<FanInNode> ref1;
+    GcPtr<FanInNode> ref2;
+    FanInNode() : id(0) { counter++; }
+    explicit FanInNode(int i) : id(i) { counter++; }
+    ~FanInNode() { counter--; }
+};
+std::atomic<int> FanInNode::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectFanInCyclicReferences) {
+    FanInNode::counter = 0;
+    {
+        auto center = make_gc<FanInNode>(0);
+        auto left = make_gc<FanInNode>(1);
+        auto right = make_gc<FanInNode>(2);
+        center->ref1 = left;
+        center->ref2 = right;
+        left->ref1 = center;
+        right->ref1 = center;
+        EXPECT_EQ(FanInNode::counter, 3);
+    }
+    EXPECT_GT(FanInNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+    GcPtrBase::collect();
+    EXPECT_EQ(FanInNode::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
 struct Complex {
     static std::atomic<int> counter;
     int data;

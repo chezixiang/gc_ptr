@@ -265,9 +265,7 @@ private:
 
         std::vector<ControlBlock*> to_delete;
         for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
+            if (cb->ref_count.exchange(0, std::memory_order_acq_rel) == 0)
                 continue;
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
@@ -482,12 +480,19 @@ public:
 
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            DecayD* heap_d = nullptr;
+            ControlBlock* cb = nullptr;
+            try {
+                heap_d = new DecayD(std::move(deleter));
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
