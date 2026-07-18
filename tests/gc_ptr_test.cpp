@@ -766,6 +766,28 @@ TEST_F(GcPtrTest, Should_HandleReleaseOnNullPointer) {
     EXPECT_EQ(result, nullptr);
 }
 
+TEST_F(GcPtrTest, Should_ReleaseWithMultipleReferences_NotDestroyObject) {
+    Counted::counter = 0;
+    {
+        auto p1 = make_gc<Counted>(42);
+        GcPtr<Counted> p2 = p1;
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+
+        Counted* raw = p1.release();
+        EXPECT_FALSE(p1);
+        EXPECT_EQ(raw->value, 42);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_TRUE(p2);
+        EXPECT_EQ(p2->value, 42);
+        EXPECT_EQ(GcPtrBase::count_references(p2.get()), 1);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
 TEST_F(GcPtrTest, Should_HandleResetOnNullPointer) {
     GcPtr<int> ptr;
 

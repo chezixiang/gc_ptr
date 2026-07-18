@@ -503,16 +503,28 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
-            }
+            ControlBlock* old_cb = cb_;
             ptr_ = nullptr;
             cb_ = nullptr;
             GcPtrBase::unregister_gcptr(this);
             GcPtrBase::register_gcptr(this, nullptr);
+
+            if (old_cb) {
+                int prev = old_cb->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+                if (prev == 1) {
+#ifdef GPTR_THREAD
+                    std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+                    if (gc_get_context().gc_in_progress.load(std::memory_order_acquire)) {
+                        old_cb->ref_count.store(1, std::memory_order_release);
+                    } else {
+                        GcPtrBase::unregister_gc_object(old);
+                        if (old_cb->destroy_ctx)
+                            old_cb->destroy_ctx(old_cb->deleter_ctx);
+                        delete old_cb;
+                    }
+                }
+            }
         }
         return old;
     }
