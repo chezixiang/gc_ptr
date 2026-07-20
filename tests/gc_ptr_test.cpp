@@ -1637,6 +1637,72 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_SafeReleaseWithMultipleReferences) {
+    Counted::counter = 0;
+    {
+        auto p1 = make_gc<Counted>(42);
+        GcPtr<Counted> p2(p1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p2.get()), 2);
+
+        Counted* raw = p1.release();
+        (void)raw;
+        EXPECT_FALSE(p1);
+        EXPECT_EQ(Counted::counter, 1);
+
+        EXPECT_TRUE(p2);
+        EXPECT_EQ(p2->value, 42);
+        {
+            GcPtr<Counted> p3(p2);
+            EXPECT_EQ(p3->value, 42);
+        }
+        EXPECT_EQ(p2->value, 42);
+        EXPECT_EQ(Counted::counter, 1);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+struct MultiRefCycleNode {
+    static std::atomic<int> counter;
+    int value;
+    GcPtr<MultiRefCycleNode> next1;
+    GcPtr<MultiRefCycleNode> next2;
+
+    MultiRefCycleNode() : value(0) { counter++; }
+    explicit MultiRefCycleNode(int v) : value(v) { counter++; }
+    ~MultiRefCycleNode() { counter--; }
+};
+std::atomic<int> MultiRefCycleNode::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectCyclicGraphWithMultipleIncomingReferences) {
+    MultiRefCycleNode::counter = 0;
+    {
+        auto a = make_gc<MultiRefCycleNode>(1);
+        auto b = make_gc<MultiRefCycleNode>(2);
+        auto c = make_gc<MultiRefCycleNode>(3);
+
+        a->next1 = b;
+        a->next2 = c;
+        b->next1 = a;
+        c->next1 = a;
+
+        EXPECT_EQ(MultiRefCycleNode::counter, 3);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+
+        a.reset();
+        b.reset();
+        c.reset();
+
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 3u);
+
+        GcPtrBase::collect();
+
+        EXPECT_EQ(MultiRefCycleNode::counter, 0);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    }
+    EXPECT_EQ(MultiRefCycleNode::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

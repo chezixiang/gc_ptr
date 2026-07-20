@@ -265,17 +265,16 @@ private:
 
         std::vector<ControlBlock*> to_delete;
         for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
+            int old_count = cb->ref_count.exchange(0, std::memory_order_acq_rel);
+            if (old_count == 0)
                 continue;
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
-            if (cb->destroy_ctx)
-                cb->destroy_ctx(cb->deleter_ctx);
             to_delete.push_back(cb);
         }
         for (auto* cb : to_delete) {
+            if (cb->destroy_ctx)
+                cb->destroy_ctx(cb->deleter_ctx);
             delete cb;
         }
     }
@@ -504,15 +503,16 @@ public:
         T* old = ptr_;
         if (old) {
             GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
-            }
+            ControlBlock* cb = cb_;
             ptr_ = nullptr;
             cb_ = nullptr;
             GcPtrBase::unregister_gcptr(this);
             GcPtrBase::register_gcptr(this, nullptr);
+            if (cb && cb->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (cb->destroy_ctx)
+                    cb->destroy_ctx(cb->deleter_ctx);
+                delete cb;
+            }
         }
         return old;
     }
