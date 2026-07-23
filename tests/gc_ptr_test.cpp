@@ -136,6 +136,44 @@ TEST_F(GcPtrTest, Should_ReleaseObject) {
     EXPECT_EQ(Counted::counter, 0);
 }
 
+TEST_F(GcPtrTest, Should_ThrowOnReleaseWithMultipleReferences) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        auto ptr2 = ptr1;
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+        EXPECT_THROW({
+            (void)ptr1.release();
+        }, std::runtime_error);
+
+        EXPECT_TRUE(ptr1);
+        EXPECT_EQ(ptr1->value, 42);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_ReleaseWithCustomDeleter) {
+    bool deleted = false;
+    int* raw = new int(77);
+    {
+        auto ptr = make_gc_with_deleter<int>(raw,
+            [&deleted](int* p) { deleted = true; delete p; });
+        EXPECT_EQ(*ptr, 77);
+        EXPECT_FALSE(deleted);
+
+        int* released = ptr.release();
+        EXPECT_EQ(released, raw);
+        EXPECT_FALSE(ptr);
+        EXPECT_FALSE(deleted);
+    }
+    EXPECT_FALSE(deleted);
+    delete raw;
+}
+
 TEST_F(GcPtrTest, Should_ImmediatelyFreeUnreferencedObjects) {
     Counted::counter = 0;
     auto root = make_gc<Counted>(1);

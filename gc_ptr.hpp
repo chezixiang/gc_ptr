@@ -503,12 +503,19 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+            int expected = 1;
+            if (!cb_->ref_count.compare_exchange_strong(expected, 0,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                throw std::runtime_error(
+                    "Cannot release GcPtr with multiple references");
             }
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+            GcPtrBase::unregister_gc_object(old);
+            if (cb_->destroy_ctx)
+                cb_->destroy_ctx(cb_->deleter_ctx);
+            delete cb_;
             ptr_ = nullptr;
             cb_ = nullptr;
             GcPtrBase::unregister_gcptr(this);
