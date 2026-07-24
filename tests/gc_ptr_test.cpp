@@ -1637,6 +1637,45 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_ThrowOnReleaseWithMultipleReferences) {
+    Counted::counter = 0;
+    {
+        auto p1 = make_gc<Counted>(42);
+        auto p2 = p1;
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+
+        EXPECT_THROW({
+            (void)p1.release();
+        }, std::runtime_error);
+
+        EXPECT_TRUE(p1);
+        EXPECT_TRUE(p2);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_PreserveOldObjectWhenResetFailsDueToRegisteredPointer) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 1);
+
+    Counted* already_registered = new Counted(2);
+    GcPtr<Counted> other(already_registered);
+
+    EXPECT_THROW({
+        ptr.reset_with_deleter(already_registered,
+            [](Counted* p) { delete p; }, sizeof(Counted));
+    }, std::runtime_error);
+
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 1);
+    EXPECT_EQ(Counted::counter, 2);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 2u);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
