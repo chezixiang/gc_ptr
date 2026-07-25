@@ -468,43 +468,55 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
-        if (new_ptr) {
+        if (!new_ptr) {
+            decref();
+            cb_ = nullptr;
+            ptr_ = nullptr;
+            GcPtrBase::unregister_gcptr(this);
+            GcPtrBase::register_gcptr(this, nullptr);
+            return;
+        }
+
+        using DecayD = std::decay_t<Deleter>;
+        DecayD* heap_d = nullptr;
+        ControlBlock* cb = nullptr;
+
+        try {
+            heap_d = new DecayD(std::move(deleter));
+            cb = new ControlBlock(
+                new_ptr, real_size,
+                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                heap_d,
+                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+        } catch (...) {
+            delete heap_d;
+            throw;
+        }
+
+        {
 #ifdef GPTR_THREAD
             std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
+                delete cb;
                 throw std::runtime_error("Pointer already registered with GC");
             }
+            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
         }
 
         decref();
-
-        if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
-            cb_ = cb;
-            ptr_ = new_ptr;
-            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
-        } else {
-            cb_ = nullptr;
-            ptr_ = nullptr;
-        }
-
+        cb_ = cb;
+        ptr_ = new_ptr;
         GcPtrBase::unregister_gcptr(this);
         GcPtrBase::register_gcptr(this, cb_);
     }
 
     [[nodiscard]] T* release() {
         T* old = ptr_;
-        if (old) {
-            GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
+        if (old && cb_) {
+            if (cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                GcPtrBase::unregister_gc_object(old);
                 if (cb_->destroy_ctx)
                     cb_->destroy_ctx(cb_->deleter_ctx);
                 delete cb_;

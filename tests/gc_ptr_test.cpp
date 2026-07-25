@@ -1637,6 +1637,72 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_NotCorruptSharedControlBlockOnRelease) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        GcPtr<Counted> ptr2(ptr1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+        Counted* raw = ptr1.release();
+        EXPECT_FALSE(ptr1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_NE(raw, nullptr);
+        EXPECT_EQ(raw->value, 42);
+
+        EXPECT_TRUE(ptr2);
+        EXPECT_EQ(ptr2.get(), raw);
+        EXPECT_EQ(ptr2->value, 42);
+        EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 1);
+
+        GcPtr<Counted> ptr3(ptr2);
+        EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 2);
+        EXPECT_EQ(Counted::counter, 1);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Should_PreserveOldObjectOnResetWithDeleterAllocationFailure) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 1);
+
+    struct ThrowOnMove {
+        bool& throw_flag;
+        explicit ThrowOnMove(bool& flag) : throw_flag(flag) {}
+        ThrowOnMove(const ThrowOnMove& other) : throw_flag(other.throw_flag) {}
+        ThrowOnMove(ThrowOnMove&& other) : throw_flag(other.throw_flag) {
+            throw std::bad_alloc();
+        }
+        void operator()(Counted* p) const { delete p; }
+    };
+
+    bool throw_flag = true;
+    ThrowOnMove deleter(throw_flag);
+    Counted* new_raw = new Counted(2);
+    EXPECT_EQ(Counted::counter, 2);
+
+    EXPECT_THROW({
+        ptr.reset_with_deleter(new_raw, std::move(deleter), sizeof(Counted));
+    }, std::bad_alloc);
+
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 1);
+    EXPECT_EQ(Counted::counter, 2);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 1);
+
+    delete new_raw;
+    EXPECT_EQ(Counted::counter, 1);
+
+    ptr.reset();
+    EXPECT_EQ(Counted::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
