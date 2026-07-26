@@ -380,6 +380,86 @@ TEST_F(GcPtrTest, Should_HandleReleaseAndManualDelete) {
     EXPECT_EQ(Counted::counter, 0);
 }
 
+TEST_F(GcPtrTest, Should_KeepOtherReferencesValidAfterRelease) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        GcPtr<Counted> ptr2(ptr1);
+        GcPtr<Counted> ptr3(ptr1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 3);
+
+        Counted* raw = ptr1.release();
+        EXPECT_FALSE(ptr1);
+        EXPECT_EQ(raw->value, 42);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_TRUE(ptr2);
+        EXPECT_TRUE(ptr3);
+        EXPECT_EQ(ptr2->value, 42);
+        EXPECT_EQ(ptr3->value, 42);
+        EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 2);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+
+        ptr2.reset();
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_TRUE(ptr3);
+        EXPECT_EQ(ptr3->value, 42);
+
+        ptr3.reset();
+        EXPECT_EQ(Counted::counter, 0);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_HandleCyclicReferencesAfterRelease) {
+    Node::counter = 0;
+    {
+        auto node1 = make_gc<Node>();
+        auto node2 = make_gc<Node>();
+        node1->next = node2;
+        node2->next = node1;
+        EXPECT_EQ(Node::counter, 2);
+
+        GcPtr<Node> extra_ref(node1);
+        EXPECT_EQ(Node::counter, 2);
+
+        Node* raw = extra_ref.release();
+        EXPECT_FALSE(extra_ref);
+        EXPECT_NE(raw, nullptr);
+        EXPECT_EQ(Node::counter, 2);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 2u);
+
+        node1.reset();
+        node2.reset();
+        EXPECT_EQ(Node::counter, 2);
+
+        GcPtrBase::collect();
+        EXPECT_EQ(Node::counter, 0);
+    }
+    EXPECT_EQ(Node::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_NotUnregisterObjectWhenMultipleReferences) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(100);
+        GcPtr<Counted> ptr2(ptr1);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+
+        Counted* raw = ptr1.release();
+        EXPECT_NE(raw, nullptr);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+        EXPECT_TRUE(ptr2);
+        EXPECT_EQ(ptr2->value, 100);
+
+        ptr2.reset();
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 TEST_F(GcPtrTest, Should_HandleNullptrOperations) {
     GcPtr<int> ptr;
     EXPECT_FALSE(ptr);

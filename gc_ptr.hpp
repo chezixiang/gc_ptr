@@ -468,33 +468,48 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
-        if (new_ptr) {
-#ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
-#endif
-            auto& ctx = gc_get_context();
-            if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
-                throw std::runtime_error("Pointer already registered with GC");
-            }
+        if (!new_ptr) {
+            decref();
+            cb_ = nullptr;
+            ptr_ = nullptr;
+            GcPtrBase::unregister_gcptr(this);
+            GcPtrBase::register_gcptr(this, nullptr);
+            return;
         }
 
-        decref();
+        using DecayD = std::decay_t<Deleter>;
+        DecayD* heap_d = nullptr;
+        ControlBlock* cb = nullptr;
 
-        if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
+        try {
+            heap_d = new DecayD(std::move(deleter));
+            cb = new ControlBlock(
                 new_ptr, real_size,
                 [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
                 heap_d,
                 [](void* ctx) { delete static_cast<DecayD*>(ctx); });
-            cb_ = cb;
-            ptr_ = new_ptr;
-            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
-        } else {
-            cb_ = nullptr;
-            ptr_ = nullptr;
+        } catch (...) {
+            delete heap_d;
+            throw;
         }
+
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        auto& ctx = gc_get_context();
+        if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
+            if (cb->destroy_ctx)
+                cb->destroy_ctx(cb->deleter_ctx);
+            delete cb;
+            throw std::runtime_error("Pointer already registered with GC");
+        }
+
+        GcPtrBase::register_gc_object(new_ptr, real_size, cb);
+
+        decref();
+
+        cb_ = cb;
+        ptr_ = new_ptr;
 
         GcPtrBase::unregister_gcptr(this);
         GcPtrBase::register_gcptr(this, cb_);
@@ -502,18 +517,32 @@ public:
 
     [[nodiscard]] T* release() {
         T* old = ptr_;
-        if (old) {
-            GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+        if (!old)
+            return nullptr;
+
+        ControlBlock* cb = cb_;
+        ptr_ = nullptr;
+        cb_ = nullptr;
+
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        GcPtrBase::unregister_gcptr(this);
+        GcPtrBase::register_gcptr(this, nullptr);
+
+        if (cb) {
+            if (cb->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (gc_get_context().gc_in_progress.load(std::memory_order_acquire)) {
+                    cb->ref_count.store(1, std::memory_order_release);
+                    return old;
+                }
+                GcPtrBase::unregister_gc_object(old);
+                if (cb->destroy_ctx)
+                    cb->destroy_ctx(cb->deleter_ctx);
+                delete cb;
             }
-            ptr_ = nullptr;
-            cb_ = nullptr;
-            GcPtrBase::unregister_gcptr(this);
-            GcPtrBase::register_gcptr(this, nullptr);
         }
+
         return old;
     }
 
