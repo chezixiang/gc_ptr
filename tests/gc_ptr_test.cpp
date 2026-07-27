@@ -766,6 +766,61 @@ TEST_F(GcPtrTest, Should_HandleReleaseOnNullPointer) {
     EXPECT_EQ(result, nullptr);
 }
 
+TEST_F(GcPtrTest, Should_ThrowOnReleaseWithSharedOwnership) {
+    Counted::counter = 0;
+    auto ptr1 = make_gc<Counted>(42);
+    GcPtr<Counted> ptr2(ptr1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+    EXPECT_THROW({
+        (void)ptr1.release();
+    }, std::runtime_error);
+
+    EXPECT_TRUE(ptr1);
+    EXPECT_TRUE(ptr2);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+}
+
+TEST_F(GcPtrTest, Should_NotCorruptOtherReferencesAfterReleaseFailure) {
+    Counted::counter = 0;
+    auto ptr1 = make_gc<Counted>(10);
+    GcPtr<Counted> ptr2(ptr1);
+    GcPtr<Counted> ptr3(ptr2);
+    EXPECT_EQ(Counted::counter, 1);
+
+    EXPECT_THROW({
+        (void)ptr1.release();
+    }, std::runtime_error);
+
+    EXPECT_EQ(ptr1->value, 10);
+    EXPECT_EQ(ptr2->value, 10);
+    EXPECT_EQ(ptr3->value, 10);
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 3);
+
+    ptr1.reset();
+    ptr2.reset();
+    ptr3.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_ReleaseSoleOwnerCorrectly) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(99);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 1);
+
+    Counted* raw = ptr.release();
+    EXPECT_FALSE(ptr);
+    EXPECT_EQ(raw->value, 99);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+    delete raw;
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 TEST_F(GcPtrTest, Should_HandleResetOnNullPointer) {
     GcPtr<int> ptr;
 
