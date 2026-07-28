@@ -376,6 +376,7 @@ public:
         try {
             heap_d = new DecayD(std::move(deleter));
         } catch (...) {
+            deleter(p);
             GcPtrBase::register_gcptr(this, nullptr);
             throw;
         }
@@ -387,6 +388,7 @@ public:
                 heap_d,
                 [](void* ctx) { delete static_cast<DecayD*>(ctx); });
         } catch (...) {
+            (*heap_d)(p);
             delete heap_d;
             GcPtrBase::register_gcptr(this, nullptr);
             throw;
@@ -400,7 +402,21 @@ public:
 
     template <typename Deleter>
     explicit GcPtr(T* p, Deleter deleter)
-        : GcPtr(p, std::move(deleter), sizeof(T)) {}
+    try : GcPtr(p, std::move(deleter), sizeof(T)) {
+    } catch (...) {
+        // The delegating ctor may throw during initialization of the
+        // 3-arg ctor's deleter parameter (move construction). If that
+        // happens, the 3-arg ctor body is never entered, so its own
+        // catch blocks cannot clean up the raw pointer `p`. We do it
+        // here using the current (by-value) deleter parameter, which
+        // is still valid because the throwing move-ctor did not modify
+        // the source object (strong exception safety) -- or at worst,
+        // calling it is better than leaking `p`.
+        if (p) {
+            deleter(p);
+        }
+        throw;
+    }
 
     explicit GcPtr(T* p)
         : GcPtr(p, [](T* ptr) { delete ptr; }, sizeof(T)) {}
@@ -482,12 +498,36 @@ public:
 
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            DecayD* heap_d = nullptr;
+            ControlBlock* cb = nullptr;
+
+            try {
+                heap_d = new DecayD(std::move(deleter));
+            } catch (...) {
+                deleter(new_ptr);
+                cb_ = nullptr;
+                ptr_ = nullptr;
+                GcPtrBase::unregister_gcptr(this);
+                GcPtrBase::register_gcptr(this, nullptr);
+                throw;
+            }
+
+            try {
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                (*heap_d)(new_ptr);
+                delete heap_d;
+                cb_ = nullptr;
+                ptr_ = nullptr;
+                GcPtrBase::unregister_gcptr(this);
+                GcPtrBase::register_gcptr(this, nullptr);
+                throw;
+            }
+
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
@@ -503,11 +543,13 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
+            if (cb_ && cb_->ref_count.load(std::memory_order_acquire) == 1) {
+                GcPtrBase::unregister_gc_object(old);
                 if (cb_->destroy_ctx)
                     cb_->destroy_ctx(cb_->deleter_ctx);
                 delete cb_;
+            } else {
+                decref();
             }
             ptr_ = nullptr;
             cb_ = nullptr;

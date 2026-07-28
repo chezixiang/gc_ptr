@@ -1637,6 +1637,198 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ---------- Bug fix regression tests ----------
+
+TEST_F(GcPtrTest, Should_NotCrash_WhenReleaseWithSharedReference) {
+    // Bug 1: release() deleted ControlBlock even when ref_count > 1,
+    // causing Use-After-Free when other shared references were destroyed.
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        GcPtr<Counted> ptr2 = ptr1;  // ref_count = 2
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+        Counted* raw = ptr1.release();
+        // release() with ref_count>1 calls decref(), ref_count becomes 1.
+        // ptr2 still owns the object via the ControlBlock.
+        // Caller MUST NOT delete raw because other refs still own it via CB.
+        (void)raw;
+
+        // ptr1 is null, ptr2 still valid
+        EXPECT_FALSE(ptr1);
+        EXPECT_TRUE(ptr2);
+        EXPECT_EQ(ptr2->value, 42);
+        // Object not destroyed, ptr2 holds the last ref via ControlBlock
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 1);
+
+        // More copies can be made from ptr2
+        GcPtr<Counted> ptr3 = ptr2;
+        EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 2);
+        EXPECT_EQ(ptr3->value, 42);
+
+        // Reset ptr2
+        ptr2.reset();
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr3.get()), 1);
+    }
+    // When ptr3 goes out of scope, decref() ref_count 1 -> 0, object destroyed.
+    // No double-free, no Use-After-Free -> no crash.
+    EXPECT_EQ(Counted::counter, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+// Helper types for Bug fix regression tests.
+struct AllocFailTrackedObj {
+    static std::atomic<int> alive;
+    AllocFailTrackedObj() { alive++; }
+    ~AllocFailTrackedObj() { alive--; }
+};
+std::atomic<int> AllocFailTrackedObj::alive{0};
+
+struct AllocFailTrackedObj2 {
+    static std::atomic<int> alive;
+    int id;
+    explicit AllocFailTrackedObj2(int i) : id(i) { alive++; }
+    ~AllocFailTrackedObj2() { alive--; }
+};
+std::atomic<int> AllocFailTrackedObj2::alive{0};
+
+// Deleter class whose move constructor throws - simulates bad_alloc during DecayD allocation.
+struct ThrowingMoveDeleter {
+    static int delete_count;
+    static bool should_throw_on_move;
+    int tag = 0;
+
+    ThrowingMoveDeleter() = default;
+    ThrowingMoveDeleter(const ThrowingMoveDeleter&) = default;
+    ThrowingMoveDeleter(ThrowingMoveDeleter&&) noexcept(false) {
+        if (should_throw_on_move) {
+            throw std::runtime_error("simulated move failure");
+        }
+    }
+    ThrowingMoveDeleter& operator=(const ThrowingMoveDeleter&) = default;
+    ThrowingMoveDeleter& operator=(ThrowingMoveDeleter&&) = delete;
+
+    template <typename T>
+    void operator()(T* p) {
+        delete_count++;
+        delete p;
+    }
+};
+int ThrowingMoveDeleter::delete_count = 0;
+bool ThrowingMoveDeleter::should_throw_on_move = false;
+
+TEST_F(GcPtrTest, Should_FreeRawPointer_WhenConstructorAllocationFails) {
+    // Bug 2: Constructor with custom Deleter leaked the raw pointer if
+    // new DecayD or new ControlBlock threw (e.g. bad_alloc).
+    AllocFailTrackedObj::alive = 0;
+    ThrowingMoveDeleter::delete_count = 0;
+
+    AllocFailTrackedObj* raw = new AllocFailTrackedObj();
+    EXPECT_EQ(AllocFailTrackedObj::alive, 1);
+    EXPECT_EQ(ThrowingMoveDeleter::delete_count, 0);
+
+    ThrowingMoveDeleter::should_throw_on_move = true;
+    ThrowingMoveDeleter deleter;
+
+    EXPECT_THROW({
+        GcPtr<AllocFailTrackedObj> ptr(raw, deleter);
+    }, std::runtime_error);
+
+    // The deleter should have been called on raw to prevent leak.
+    EXPECT_EQ(ThrowingMoveDeleter::delete_count, 1);
+    EXPECT_EQ(AllocFailTrackedObj::alive, 0);
+    // No lingering GC records.
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+    ThrowingMoveDeleter::should_throw_on_move = false;
+}
+
+TEST_F(GcPtrTest, Should_FreeNewPointer_WhenResetWithDeleterAllocationFails) {
+    // Bug 3: reset_with_deleter() leaked new_ptr if new DecayD or new
+    // ControlBlock threw after decref() had already released the old object.
+    AllocFailTrackedObj2::alive = 0;
+    ThrowingMoveDeleter::delete_count = 0;
+
+    // Old object
+    auto old_ptr = make_gc<AllocFailTrackedObj2>(1);
+    EXPECT_EQ(AllocFailTrackedObj2::alive, 1);
+
+    // New raw pointer to reset to
+    AllocFailTrackedObj2* new_raw = new AllocFailTrackedObj2(2);
+    EXPECT_EQ(AllocFailTrackedObj2::alive, 2);
+    EXPECT_EQ(ThrowingMoveDeleter::delete_count, 0);
+
+    ThrowingMoveDeleter::should_throw_on_move = true;
+    ThrowingMoveDeleter deleter;
+
+    EXPECT_THROW({
+        old_ptr.reset_with_deleter(new_raw, deleter, sizeof(AllocFailTrackedObj2));
+    }, std::runtime_error);
+
+    // new_raw must have been freed by the deleter on the failure path.
+    EXPECT_EQ(ThrowingMoveDeleter::delete_count, 1);
+    // Old object was already decref'd and destroyed (ref_count was 1).
+    // ptr is now empty.
+    EXPECT_FALSE(old_ptr);
+    // Both objects are freed, no leaks.
+    EXPECT_EQ(AllocFailTrackedObj2::alive, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+    ThrowingMoveDeleter::should_throw_on_move = false;
+}
+
+TEST_F(GcPtrTest, Should_PreserveOtherSharedRefs_AfterRelease) {
+    // More complete test for Bug 1: verify deep copying and destruction of
+    // multiple shared references after release() on one of them.
+    Counted::counter = 0;
+    {
+        auto root = make_gc<Counted>(100);
+        // Create several shared references.
+        GcPtr<Counted> ref1 = root;
+        GcPtr<Counted> ref2 = root;
+        GcPtr<Counted> ref3 = root;
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(root.get()), 4);
+
+        // Release root - must NOT destroy the ControlBlock or the object.
+        Counted* raw_root = root.release();
+        EXPECT_FALSE(root);
+        EXPECT_EQ(GcPtrBase::count_references(raw_root), 3);
+        EXPECT_EQ(Counted::counter, 1);
+
+        // Other refs still work.
+        EXPECT_EQ(ref1->value, 100);
+        EXPECT_EQ(ref2->value, 100);
+        EXPECT_EQ(ref3->value, 100);
+
+        // ref1 goes out of scope
+        {
+            GcPtr<Counted> ref4 = ref2;  // another copy
+            EXPECT_EQ(GcPtrBase::count_references(raw_root), 4);
+        }
+        EXPECT_EQ(GcPtrBase::count_references(raw_root), 3);
+
+        // Destroy refs manually
+        ref1.reset();
+        EXPECT_EQ(GcPtrBase::count_references(raw_root), 2);
+        ref2.reset();
+        EXPECT_EQ(GcPtrBase::count_references(raw_root), 1);
+
+        // Last ref destroyed, object actually freed now.
+        ref3.reset();
+        EXPECT_EQ(Counted::counter, 0);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+        // raw_root was already deleted by the last ref3 destructor.
+        // Do NOT delete raw_root here - it would double-free.
+        (void)raw_root;
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
