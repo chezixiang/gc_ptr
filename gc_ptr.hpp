@@ -321,7 +321,6 @@ public:
             new (obj) T(std::forward<Args>(args)...);
         } catch (...) {
             operator delete(obj);
-            GcPtrBase::register_gcptr(this, nullptr);
             throw;
         }
 
@@ -334,7 +333,6 @@ public:
         } catch (...) {
             obj->~T();
             operator delete(obj);
-            GcPtrBase::register_gcptr(this, nullptr);
             throw;
         }
 
@@ -365,7 +363,6 @@ public:
 #endif
         auto& ctx = gc_get_context();
         if (ctx.gc_objects.find(p) != ctx.gc_objects.end()) {
-            GcPtrBase::register_gcptr(this, nullptr);
             throw std::runtime_error("Pointer already registered with GC");
         }
 
@@ -376,7 +373,6 @@ public:
         try {
             heap_d = new DecayD(std::move(deleter));
         } catch (...) {
-            GcPtrBase::register_gcptr(this, nullptr);
             throw;
         }
 
@@ -388,7 +384,6 @@ public:
                 [](void* ctx) { delete static_cast<DecayD*>(ctx); });
         } catch (...) {
             delete heap_d;
-            GcPtrBase::register_gcptr(this, nullptr);
             throw;
         }
 
@@ -503,11 +498,19 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
             if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+                int prev_count = cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+                if (prev_count == 1) {
+                    // Last reference: clean up control block but not the object
+#ifdef GPTR_THREAD
+                    std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+                    if (cb_->destroy_ctx)
+                        cb_->destroy_ctx(cb_->deleter_ctx);
+                    GcPtrBase::unregister_gc_object(old);
+                    delete cb_;
+                }
+                // else: other references exist, cb remains valid for them
             }
             ptr_ = nullptr;
             cb_ = nullptr;

@@ -1637,6 +1637,72 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_NotCorruptOtherRefs_On_ReleaseShared) {
+    // Regression test: release() on one shared GcPtr must not invalidate
+    // other GcPtrs referencing the same control block (previously UAF).
+    Counted::counter = 0;
+    {
+        GcPtr<Counted> p1 = make_gc<Counted>(42);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(p1->value, 42);
+
+        GcPtr<Counted> p2 = p1;  // ref_count -> 2
+        EXPECT_EQ(p1, p2);
+        EXPECT_EQ(p2->value, 42);
+
+        // Release one reference; the other must remain fully usable.
+        Counted* raw = p1.release();
+        EXPECT_FALSE(p1);
+        EXPECT_EQ(raw->value, 42);
+
+        // p2 must still be valid and dereferenceable (no UAF on cb_).
+        EXPECT_TRUE(p2);
+        EXPECT_EQ(p2->value, 42);
+        p2->value = 100;
+        EXPECT_EQ(p2->value, 100);
+        EXPECT_EQ(raw->value, 100);  // same underlying object
+
+        // Release p2 too (now last ref) and manually delete the object.
+        Counted* raw2 = p2.release();
+        EXPECT_FALSE(p2);
+        EXPECT_EQ(raw, raw2);
+
+        delete raw;
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_NotLeaveDanglingGcPtrs_AfterCtorException) {
+    // Regression test: constructors that throw must not leave stale
+    // (dangling) entries in all_ptrs that GC could later traverse.
+    ThrowInConstructor::throw_count = 0;
+    std::size_t before_count = GcPtrBase::gc_object_count();
+
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_THROW({
+            GcPtr<ThrowInConstructor> ptr = make_gc<ThrowInConstructor>();
+            (void)ptr;
+        }, std::runtime_error);
+    }
+    EXPECT_EQ(ThrowInConstructor::throw_count, 10);
+
+    // Also exercise the (T*, Deleter) ctor error path with an already-registered ptr.
+    {
+        int* raw = new int(1);
+        GcPtr<int> owner(raw);
+        EXPECT_THROW({
+            GcPtr<int> dup(raw, [](int*) {});
+        }, std::runtime_error);
+    }
+
+    // Running collect must not crash or exhibit UB from dangling all_ptrs entries.
+    EXPECT_NO_THROW({
+        GcPtrBase::collect();
+    });
+
+    EXPECT_EQ(GcPtrBase::gc_object_count(), before_count);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
