@@ -240,22 +240,16 @@ private:
             }
         }
 
-        std::vector<ControlBlock*> garbage;
-        for (auto it = ctx.gc_objects.begin(); it != ctx.gc_objects.end();) {
-            if (marked.count(it->first) == 0) {
-                garbage.push_back(it->second);
-                it = ctx.gc_objects.erase(it);
-                ctx.ranges_dirty = true;
-            } else {
-                ++it;
+        std::vector<ControlBlock*> garbage_candidates;
+        for (const auto& [obj_addr, cb] : ctx.gc_objects) {
+            if (marked.count(obj_addr) == 0) {
+                garbage_candidates.push_back(cb);
             }
         }
 
-        std::set<ControlBlock*> garbage_set(garbage.begin(), garbage.end());
         std::vector<const void*> orphaned_ptrs;
         for (const auto& [gcptr_addr, cb] : ctx.all_ptrs) {
-            if (!cb || garbage_set.count(cb) ||
-                ctx.gc_objects.find(cb->object) == ctx.gc_objects.end()) {
+            if (!cb || ctx.gc_objects.find(cb->object) == ctx.gc_objects.end()) {
                 orphaned_ptrs.push_back(gcptr_addr);
             }
         }
@@ -263,18 +257,36 @@ private:
             ctx.all_ptrs.erase(addr);
         }
 
+        std::set<ControlBlock*> destroyed;
         std::vector<ControlBlock*> to_delete;
-        for (auto* cb : garbage) {
+        for (auto* cb : garbage_candidates) {
             int expected = 1;
             if (!cb->ref_count.compare_exchange_strong(expected, 0,
                     std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
+            if (cb->object) {
+                ctx.gc_objects.erase(cb->object);
+                ctx.ranges_dirty = true;
+            }
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
             if (cb->destroy_ctx)
                 cb->destroy_ctx(cb->deleter_ctx);
+            destroyed.insert(cb);
             to_delete.push_back(cb);
         }
+
+        std::vector<const void*> post_orphaned;
+        for (const auto& [gcptr_addr, cb] : ctx.all_ptrs) {
+            if (!cb || destroyed.count(cb) ||
+                ctx.gc_objects.find(cb->object) == ctx.gc_objects.end()) {
+                post_orphaned.push_back(gcptr_addr);
+            }
+        }
+        for (auto* addr : post_orphaned) {
+            ctx.all_ptrs.erase(addr);
+        }
+
         for (auto* cb : to_delete) {
             delete cb;
         }
@@ -406,7 +418,10 @@ public:
         : GcPtr(p, [](T* ptr) { delete ptr; }, sizeof(T)) {}
 
     GcPtr(const GcPtr& other) : ptr_(other.ptr_), cb_(other.cb_) {
-        incref();
+        if (!incref()) {
+            ptr_ = nullptr;
+            cb_ = nullptr;
+        }
         GcPtrBase::register_gcptr(this, cb_);
     }
 
@@ -422,10 +437,15 @@ public:
     GcPtr& operator=(const GcPtr& other) {
         if (this == &other)
             return *this;
+        T* new_ptr = other.ptr_;
+        ControlBlock* new_cb = other.cb_;
+        if (new_cb && !incref_cb(new_cb)) {
+            new_ptr = nullptr;
+            new_cb = nullptr;
+        }
         decref();
-        ptr_ = other.ptr_;
-        cb_ = other.cb_;
-        incref();
+        ptr_ = new_ptr;
+        cb_ = new_cb;
         GcPtrBase::unregister_gcptr(this);
         GcPtrBase::register_gcptr(this, cb_);
         return *this;
@@ -483,11 +503,17 @@ public:
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
             auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            ControlBlock* cb = nullptr;
+            try {
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
@@ -554,6 +580,20 @@ public:
     static void set_context(GcContext* ctx) { GcPtrBase::set_context(ctx); }
     static void reset_context() { GcPtrBase::reset_context(); }
 
+    // Internal helper exposed for testing with GC_PTR_EXPOSE_INTERNALS
+    [[nodiscard]] static bool incref_cb(ControlBlock* cb) {
+        if (!cb)
+            return false;
+        int cur = cb->ref_count.load(std::memory_order_acquire);
+        do {
+            if (cur == 0)
+                return false;
+        } while (!cb->ref_count.compare_exchange_weak(
+            cur, cur + 1,
+            std::memory_order_acq_rel, std::memory_order_acquire));
+        return true;
+    }
+
     friend bool operator==(const GcPtr& a, const GcPtr& b) {
         return a.ptr_ == b.ptr_;
     }
@@ -577,9 +617,8 @@ private:
     T* ptr_;
     ControlBlock* cb_;
 
-    void incref() {
-        if (cb_)
-            cb_->ref_count.fetch_add(1, std::memory_order_relaxed);
+    bool incref() {
+        return incref_cb(cb_);
     }
 
     void decref() {

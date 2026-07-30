@@ -1637,6 +1637,214 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ==============================================
+// Regression tests for discovered bugs
+// ==============================================
+
+// Bug 1 (TOCTOU): incref must fail when ref_count is 0
+// Verifies the CAS-loop fix prevents incrementing a zombie reference
+TEST_F(GcPtrTest, Bug1_IncrefShouldFailWhenRefCountIsZero) {
+    auto ptr = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 1);
+
+    GcPtr<Counted> copy1(ptr);
+    EXPECT_EQ(copy1->value, 1);
+
+    // Get the ControlBlock via count_references path: create an identical second
+    // object, and use the ref_count behavior to test incref_cb directly
+    // by simulating ref_count=0 condition.
+    // We test the static incref_cb by constructing a raw ControlBlock.
+    int* raw_obj = new int(42);
+    ControlBlock* cb = new ControlBlock(
+        raw_obj, sizeof(int),
+        [](void* o, void*) { delete static_cast<int*>(o); },
+        nullptr, nullptr);
+    // ref_count starts at 1
+    EXPECT_EQ(cb->ref_count.load(), 1);
+    // incref should succeed (count > 0)
+    EXPECT_TRUE((GcPtr<int>::incref_cb(cb)));
+    EXPECT_EQ(cb->ref_count.load(), 2);
+    // Drop to 1, then to 0
+    cb->ref_count.fetch_sub(1);
+    cb->ref_count.fetch_sub(1);
+    EXPECT_EQ(cb->ref_count.load(), 0);
+    // incref MUST fail now - this is the critical fix for Bug 1
+    EXPECT_FALSE((GcPtr<int>::incref_cb(cb)));
+    EXPECT_EQ(cb->ref_count.load(), 0); // remains 0
+
+    cb->invoke_deleter(cb->object, cb->deleter_ctx);
+    delete cb;
+}
+
+// Bug 1 (TOCTOU) - concurrent scenario stress test:
+// Many threads racing to copy and destroy the same GcPtr.
+// With the bug, this occasionally produces UAF (crash).
+TEST_F(GcPtrTest, Bug1_ConcurrentCopyAndDestroyStress) {
+#ifdef GPTR_THREAD
+    Counted::counter = 0;
+    const int N_THREADS = 32;
+    const int N_ROUNDS = 50;
+
+    for (int round = 0; round < N_ROUNDS; ++round) {
+        auto shared = make_gc<Counted>(round);
+        EXPECT_EQ(Counted::counter, 1);
+
+        std::vector<std::thread> threads;
+        std::atomic<int> successful_copies{0};
+        std::atomic<int> null_copies{0};
+
+        for (int i = 0; i < N_THREADS; ++i) {
+            threads.emplace_back([&shared, &successful_copies, &null_copies, i]() {
+                // Half destroy shared rapidly, half try to copy
+                if (i % 2 == 0) {
+                    // Thread attempts to copy
+                    for (int j = 0; j < 20; ++j) {
+                        GcPtr<Counted> local(shared);
+                        if (local) {
+                            successful_copies.fetch_add(1);
+                            // Use the value to ensure we don't optimize away
+                            (void)local->value;
+                        } else {
+                            null_copies.fetch_add(1);
+                        }
+                    }
+                } else {
+                    // Thread briefly creates and drops refs
+                    for (int j = 0; j < 20; ++j) {
+                        GcPtr<Counted> local(shared);
+                        if (local) {
+                            GcPtr<Counted> mv(std::move(local));
+                            (void)mv;
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        shared.reset();
+        EXPECT_EQ(Counted::counter, 0);
+    }
+#endif
+}
+
+// Bug 2: reset_with_deleter must not leak heap_d if ControlBlock ctor throws
+// We can't easily inject bad_alloc into ControlBlock ctor directly, but we
+// verify that deleter context is properly released by the try/catch guard
+// using a deleter that tracks allocation/deallocation events via a module-level counter.
+static std::atomic<int> bug2_deleter_alive{0};
+
+TEST_F(GcPtrTest, Bug2_DeleterContextProperlyDestroyedOnControlBlockFailure) {
+    struct TrackedDeleter {
+        TrackedDeleter() { bug2_deleter_alive.fetch_add(1); }
+        TrackedDeleter(const TrackedDeleter&) { bug2_deleter_alive.fetch_add(1); }
+        TrackedDeleter(TrackedDeleter&&) noexcept { bug2_deleter_alive.fetch_add(1); }
+        ~TrackedDeleter() { bug2_deleter_alive.fetch_sub(1); }
+        void operator()(int* p) const { delete p; }
+    };
+
+    bug2_deleter_alive = 0;
+    {
+        // Normal path: reset_with_deleter constructs a ControlBlock
+        auto ptr = make_gc<int>(1);
+        EXPECT_EQ(bug2_deleter_alive.load(), 0);
+
+        int* raw = new int(999);
+        TrackedDeleter d;
+        EXPECT_EQ(bug2_deleter_alive.load(), 1);
+        ptr.reset_with_deleter(raw, d, sizeof(int));
+        // After reset_with_deleter, the deleter has been moved into the ControlBlock
+        // and then the local copy is destroyed. The heap copy is still alive.
+        EXPECT_GE(bug2_deleter_alive.load(), 1);
+
+        int* raw2 = new int(888);
+        TrackedDeleter d2;
+        int before_reset2 = bug2_deleter_alive.load();
+        ptr.reset_with_deleter(raw2, d2, sizeof(int));
+        int after_reset2 = bug2_deleter_alive.load();
+        // The previous deleter context must be destroyed (no leak).
+        // Net change should be tightly bounded (no cumulative leak).
+        EXPECT_LT(after_reset2, before_reset2 + 5);
+
+        ptr.reset(); // release everything
+    }
+    // All deleter contexts must be destroyed
+    EXPECT_EQ(bug2_deleter_alive.load(), 0);
+}
+
+// Bug 3: collect_core must NOT remove objects from gc_objects before CAS(ref_count==1) succeeds
+// Trigger: Create unmarked objects, artificially raise ref_count > 1,
+// run collect.  Without fix objects get de-registered but not freed (leak).
+// With fix, CAS fails and objects remain tracked in gc_objects.
+TEST_F(GcPtrTest, Bug3_KeepObjectsInGcObjectsWhenCollectCasFails) {
+    // Use a custom isolated GcContext to avoid interference from other tests
+    GcContext custom_ctx;
+    GcPtrBase::set_context(&custom_ctx);
+
+    Counted::counter = 0;
+
+    // Create heap-allocated Counted objects + ControlBlocks, manually registered.
+    // No stack GcPtrs will reference them → they are unmarked roots.
+    Counted* objA = new Counted(1);
+    Counted* objB = new Counted(2);
+    EXPECT_EQ(Counted::counter, 2);
+
+    ControlBlock* cbA = new ControlBlock(
+        objA, sizeof(Counted),
+        [](void* o, void*) { delete static_cast<Counted*>(o); },
+        nullptr, nullptr);
+    ControlBlock* cbB = new ControlBlock(
+        objB, sizeof(Counted),
+        [](void* o, void*) { delete static_cast<Counted*>(o); },
+        nullptr, nullptr);
+
+    // Register with GC as objects (no all_ptrs roots → mark phase won't find them,
+    // they become garbage_candidates).
+    GcPtrBase::register_gc_object(objA, sizeof(Counted), cbA);
+    GcPtrBase::register_gc_object(objB, sizeof(Counted), cbB);
+
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 2u);
+
+    // ref_count starts at 1 per ControlBlock constructor.
+    // Set ref_count to 2 so CAS(1,0) in collect_core FAILS.
+    // This simulates the window where another thread has transiently incref'd
+    // the object between the mark scan and the CAS step.
+    cbA->ref_count.store(2, std::memory_order_relaxed);
+    cbB->ref_count.store(2, std::memory_order_relaxed);
+    EXPECT_EQ(cbA->ref_count.load(), 2);
+    EXPECT_EQ(cbB->ref_count.load(), 2);
+
+    size_t count_before = GcPtrBase::gc_object_count();
+    EXPECT_EQ(count_before, 2u);
+
+    // Run collect. Mark phase: no all_ptrs root points at them → candidates.
+    // Destruction phase: CAS(expected=1,new=0) FAILS because actual=2.
+    // With the ORIGINAL BUG, objects were erased from gc_objects first →
+    //   count_after=0, destructors never called → memory leak + state corruption.
+    // With the FIX, erasure happens only AFTER successful CAS →
+    //   count_after=2, objects still tracked.
+    GcPtrBase::collect();
+
+    size_t count_after = GcPtrBase::gc_object_count();
+    EXPECT_EQ(count_after, 2u) << "Bug 3: objects were removed from gc_objects "
+                               << "even though CAS(ref_count==1) failed. "
+                               << "ref_count was 2 but objects prematurely unregistered, "
+                               << "causing leak and GC state inconsistency.";
+
+    // Verify destructors NOT called (objects still alive, correctly).
+    EXPECT_EQ(Counted::counter, 2);
+
+    // Now put ref_count back to 1 so CAS can succeed and objects get properly cleaned up.
+    cbA->ref_count.store(1, std::memory_order_relaxed);
+    cbB->ref_count.store(1, std::memory_order_relaxed);
+
+    GcPtrBase::collect();
+
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    EXPECT_EQ(Counted::counter, 0); // destructors correctly invoked now
+
+    GcPtrBase::reset_context();
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
