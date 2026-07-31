@@ -1637,6 +1637,174 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ============================================================
+// Regression tests for post-submit correctness bugs
+// ============================================================
+
+// Bug #1 Regression: release() with ref_count > 1 used to unconditionally
+// delete the ControlBlock and call destroy_ctx, leaving sibling GcPtr
+// instances that shared the same object with a dangling ControlBlock*.
+// That caused a heap-use-after-free when the sibling was later destructed.
+TEST_F(GcPtrTest, Regression_ReleaseSharedReference_NoUseAfterFree) {
+    Counted::counter = 0;
+    {
+        auto ptr1 = make_gc<Counted>(42);
+        GcPtr<Counted> ptr2 = ptr1;  // ref_count = 2
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+        Counted* raw = ptr1.release();
+        EXPECT_FALSE(ptr1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_TRUE(ptr2);
+
+        // The sibling pointer must remain fully functional after the
+        // other owner called release().  Previously this dereferenced a
+        // freed ControlBlock.
+        EXPECT_EQ(ptr2->value, 42);
+
+        // When the sibling dies, it MUST NOT attempt to delete the object
+        // (release() transferred ownership to the caller via `raw`).
+        // Before the fix, this double-deleted and crashed.
+        { GcPtr<Counted> tmp(std::move(ptr2)); }
+        EXPECT_EQ(Counted::counter, 1);  // still alive (owned by raw)
+
+        delete raw;  // caller's responsibility after release()
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// Ensure release() on a sole reference still works correctly (unchanged
+// behaviour from the original contract).
+TEST_F(GcPtrTest, Regression_ReleaseSoleReference_StillWorks) {
+    Counted::counter = 0;
+    {
+        auto ptr = make_gc<Counted>(7);
+        EXPECT_EQ(Counted::counter, 1);
+        Counted* raw = ptr.release();
+        EXPECT_FALSE(ptr);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(raw->value, 7);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+        delete raw;
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    GcPtrBase::collect();
+}
+
+// Bug #2 Regression: reset_with_deleter() violated the strong exception
+// guarantee by calling decref() (which destroyed the OLD object) BEFORE
+// allocating the new heap-d deleter and ControlBlock.  If operator new
+// threw during the allocation of the new resources, the GcPtr was left
+// empty and its previous object was permanently lost.
+//
+// Fix: pre-allocate all new resources first, then commit.
+
+// Deleter whose COPY and MOVE constructors throw when the global flag
+// is set.  This lets us inject a failure at either the parameter-copy
+// site (before function entry) OR the placement-new inside
+// reset_with_deleter at `new DecayD(std::move(deleter))`, which runs
+// AFTER the old-buggy code would have destroyed the original object.
+// The class must be at namespace scope so the static member has linkage.
+struct RegressionThrowingDeleter {
+    static bool throw_on_copy;
+    static bool throw_on_move;
+    std::string payload{"tag_to_force_heap_allocation_for_std_string"};
+    RegressionThrowingDeleter() = default;
+    RegressionThrowingDeleter(const RegressionThrowingDeleter& o)
+        : payload(o.payload) {
+        if (throw_on_copy) throw std::bad_alloc();
+    }
+    RegressionThrowingDeleter(RegressionThrowingDeleter&& o)
+        : payload(std::move(o.payload)) {
+        if (throw_on_move) throw std::bad_alloc();
+    }
+    RegressionThrowingDeleter& operator=(const RegressionThrowingDeleter& o) {
+        payload = o.payload;
+        if (throw_on_copy) throw std::bad_alloc();
+        return *this;
+    }
+    RegressionThrowingDeleter& operator=(RegressionThrowingDeleter&& o) {
+        payload = std::move(o.payload);
+        if (throw_on_move) throw std::bad_alloc();
+        return *this;
+    }
+    void operator()(Counted* p) const { delete p; }
+};
+bool RegressionThrowingDeleter::throw_on_copy = false;
+bool RegressionThrowingDeleter::throw_on_move = false;
+
+TEST_F(GcPtrTest, Regression_ResetWithDeleter_StrongExceptionGuarantee) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(999);
+    Counted* original_raw = ptr.get();
+    int original_value = ptr->value;
+    int alive_before = Counted::counter.load();
+    std::size_t gc_count_before = GcPtrBase::gc_object_count();
+
+    // --- Scenario 1: fail during parameter copy (before function entry).
+    // Even the old code handled this correctly because decref() hadn't run yet.
+    {
+        Counted* new_raw = new Counted(111);  // alive_after = alive_before + 1
+        RegressionThrowingDeleter deleter;
+        RegressionThrowingDeleter::throw_on_copy = true;
+        RegressionThrowingDeleter::throw_on_move = false;
+        EXPECT_THROW(
+            ptr.reset_with_deleter(new_raw, deleter, sizeof(Counted)),
+            std::bad_alloc);
+        RegressionThrowingDeleter::throw_on_copy = false;
+
+        // new_raw was NOT adopted, so ptr is untouched and new_raw leaks
+        // unless we delete it ourselves.
+        EXPECT_EQ(Counted::counter.load(), alive_before + 1);
+        EXPECT_TRUE(ptr);
+        EXPECT_EQ(ptr.get(), original_raw);
+        EXPECT_EQ(ptr->value, original_value);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), gc_count_before);
+        delete new_raw;  // caller cleans up; reset_with_deleter threw early
+        EXPECT_EQ(Counted::counter.load(), alive_before);
+    }
+
+    // --- Scenario 2: fail during the MOVE construction that happens inside
+    // reset_with_deleter's body, at `new DecayD(std::move(deleter))`.  This
+    // is the critical path: in the old code, decref() ran BEFORE this
+    // allocation, so a throw here left the GcPtr empty and the original
+    // object permanently destroyed.
+    //
+    // We call with a move-only xvalue so the parameter is constructed via
+    // move (ok, no throw), then inside the function the second move into
+    // heap_d throws, hitting the exact buggy path.
+    {
+        Counted* new_raw = new Counted(222);  // alive_after = alive_before + 1
+        RegressionThrowingDeleter deleter2;
+        RegressionThrowingDeleter::throw_on_copy = false;
+        RegressionThrowingDeleter::throw_on_move = true;
+        EXPECT_THROW(
+            ptr.reset_with_deleter(new_raw, std::move(deleter2), sizeof(Counted)),
+            std::bad_alloc);
+        RegressionThrowingDeleter::throw_on_move = false;
+
+        // STRONG GUARANTEE: old state MUST remain completely intact.
+        EXPECT_EQ(Counted::counter.load(), alive_before + 1)
+            << "Alive count wrong - original object may have been destroyed on failed reset!";
+        EXPECT_TRUE(ptr) << "GcPtr became null on failed reset!";
+        EXPECT_EQ(ptr.get(), original_raw) << "GcPtr no longer points to original!";
+        EXPECT_EQ(ptr->value, original_value) << "GcPtr value changed on failed reset!";
+        EXPECT_EQ(GcPtrBase::gc_object_count(), gc_count_before)
+            << "gc_objects registry changed size on failed reset!";
+
+        // Reset's target was never adopted; caller must clean it up.
+        delete new_raw;
+    }
+
+    // Final sanity: ptr still holds its original object correctly.
+    EXPECT_EQ(Counted::counter.load(), alive_before);
+    ptr.reset();
+    EXPECT_EQ(Counted::counter.load(), 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -468,6 +468,12 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
+        using DecayD = std::decay_t<Deleter>;
+        DecayD* heap_d = nullptr;
+        ControlBlock* cb = nullptr;
+
+        // Duplicate-registration check must happen before any state change so
+        // that a throw here leaves the GcPtr completely unchanged.
         if (new_ptr) {
 #ifdef GPTR_THREAD
             std::lock_guard<std::recursive_mutex> lock(gc_mutex());
@@ -478,16 +484,30 @@ public:
             }
         }
 
+        // PRE-ALLOCATE all new resources BEFORE touching the old object.
+        // This provides the STRONG EXCEPTION GUARANTEE: if anything below
+        // throws (bad_alloc during copy/move of the deleter or allocation of
+        // the ControlBlock), the old object is still alive and *this is
+        // unchanged.
+        if (new_ptr) {
+            heap_d = new DecayD(std::move(deleter));
+            try {
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
+        }
+
+        // --- Commit point: nothing below this line should throw on a path
+        //     that leaves *this in an inconsistent state. ---
         decref();
 
         if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
@@ -503,11 +523,38 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
             if (cb_) {
-                if (cb_->destroy_ctx)
+                // Remove the object from GC registry in ALL cases: the caller
+                // is taking ownership and will manage lifetime manually.
+                GcPtrBase::unregister_gc_object(old);
+
+                // Destroy the deleter and null out its function pointers so
+                // that ANY remaining shared GcPtr reference (ref_count > 1)
+                // will NOT attempt to double-delete the released object.
+                if (cb_->destroy_ctx) {
                     cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+                    cb_->destroy_ctx = nullptr;
+                    cb_->deleter_ctx = nullptr;
+                }
+                cb_->invoke_deleter = nullptr;
+
+                const int refs = cb_->ref_count.load(std::memory_order_acquire);
+                if (refs == 1) {
+                    // Sole owner: no other GcPtr references the ControlBlock,
+                    // it is safe to free it now.
+                    delete cb_;
+                } else {
+                    // Shared ownership: release *this's reference but leave
+                    // the (now neutered) ControlBlock alive for the sibling
+                    // GcPtr instances.  Their decref() will delete the CB
+                    // when the last shared reference disappears, but since
+                    // invoke_deleter/destroy_ctx are null they cannot
+                    // double-free the raw object the caller now owns.
+                    cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+                }
             }
             ptr_ = nullptr;
             cb_ = nullptr;
