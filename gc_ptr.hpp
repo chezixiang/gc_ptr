@@ -468,26 +468,43 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
-        if (new_ptr) {
 #ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
+
+        if (new_ptr) {
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
                 throw std::runtime_error("Pointer already registered with GC");
             }
         }
 
+        using DecayD = std::decay_t<Deleter>;
+        DecayD* heap_d = nullptr;
+        ControlBlock* cb = nullptr;
+
+        if (new_ptr) {
+            try {
+                heap_d = new DecayD(std::move(deleter));
+            } catch (...) {
+                throw;
+            }
+
+            try {
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
+        }
+
         decref();
 
         if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);

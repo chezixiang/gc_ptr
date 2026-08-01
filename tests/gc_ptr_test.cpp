@@ -1637,6 +1637,170 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// 自定义 deleter：跟踪实例数量，用于检测泄漏
+struct CountingDeleter {
+    static std::atomic<int> alive_count;
+    static std::atomic<int> construct_count;
+    static std::atomic<int> destruct_count;
+
+    CountingDeleter() {
+        alive_count++;
+        construct_count++;
+    }
+
+    CountingDeleter(const CountingDeleter&) {
+        alive_count++;
+        construct_count++;
+    }
+
+    CountingDeleter(CountingDeleter&&) noexcept {
+        alive_count++;
+        construct_count++;
+    }
+
+    ~CountingDeleter() {
+        alive_count--;
+        destruct_count++;
+    }
+
+    void operator()(int* p) const {
+        delete p;
+    }
+};
+std::atomic<int> CountingDeleter::alive_count{0};
+std::atomic<int> CountingDeleter::construct_count{0};
+std::atomic<int> CountingDeleter::destruct_count{0};
+
+TEST_F(GcPtrTest, ResetWithDeleter_BalancesDeleterLifetime_NormalPath) {
+    CountingDeleter::alive_count = 0;
+    CountingDeleter::construct_count = 0;
+    CountingDeleter::destruct_count = 0;
+
+    {
+        GcPtr<int> ptr;
+
+        {
+            CountingDeleter d;
+            EXPECT_EQ(CountingDeleter::alive_count, 1);
+
+            int* raw = new int(42);
+            // deleter 按值传递：先复制构造参数 deleter → 再移动构造 heap_d
+            ptr.reset_with_deleter(raw, d, sizeof(int));
+
+            // 当前存活：d (1) + 参数 deleter 已析构 + heap_d (1) = 至少 1 (d) + 1 (heap_d)
+            // （参数 deleter 在函数返回时析构）
+            EXPECT_GE(CountingDeleter::alive_count, 1);
+        }
+        // d 离开作用域被析构，参数 deleter 已析构，只剩 heap_d
+        EXPECT_EQ(CountingDeleter::alive_count, 1);
+
+        // reset 到另一个对象 → 旧的 deleter (heap_d) 应被销毁
+        // 但在 reset_with_deleter 内部：旧 heap_d 在 decref 中销毁，新参数 deleter + 新 heap_d 创建
+        // 所以某一瞬间旧 + 新同时存在
+        int* raw2 = new int(99);
+        CountingDeleter d2;
+        ptr.reset_with_deleter(raw2, d2, sizeof(int));
+
+        // d2 + 新 heap_d，旧 heap_d 已析构，参数 deleter 已析构
+        EXPECT_GE(CountingDeleter::alive_count, 1);
+    }
+
+    // ptr 离开作用域 → 所有 deleter 都应被析构
+    EXPECT_EQ(CountingDeleter::alive_count, 0);
+    EXPECT_GT(CountingDeleter::construct_count, 0);
+    // 关键断言：所有构造都对应一次析构 → 无泄漏
+    EXPECT_EQ(CountingDeleter::construct_count, CountingDeleter::destruct_count);
+}
+
+TEST_F(GcPtrTest, ResetWithDeleter_BalancesDeleterLifetime_OnDoubleRegistration) {
+    CountingDeleter::alive_count = 0;
+    CountingDeleter::construct_count = 0;
+    CountingDeleter::destruct_count = 0;
+
+    auto existing = make_gc<int>(777);
+    EXPECT_EQ(CountingDeleter::alive_count, 0);
+
+    {
+        GcPtr<int> ptr = make_gc<int>(1);
+        EXPECT_EQ(CountingDeleter::alive_count, 0);
+
+        int before_obj_cnt = Counted::counter;
+
+        CountingDeleter d;
+        EXPECT_EQ(CountingDeleter::construct_count, 1);
+        EXPECT_EQ(CountingDeleter::alive_count, 1);
+
+        // 尝试 reset 到已注册的指针 → 抛异常
+        // 注意：Deleter 按值传递 → 参数 deleter 会先从 d 复制构造 (construct=2)
+        // 然后检查发现已注册 → 抛异常 → 参数 deleter 析构 (destruct=1)
+        EXPECT_THROW({
+            ptr.reset_with_deleter(existing.get(), d, sizeof(int));
+        }, std::runtime_error);
+
+        // 异常抛出后：
+        // - d 本身还在栈上（alive=1）
+        // - 参数 deleter 已析构 (construct=2, destruct=1, alive=1)
+        EXPECT_EQ(CountingDeleter::alive_count, 1);
+        EXPECT_GE(CountingDeleter::construct_count, 1);
+
+        // ptr 应保持原对象不变（强异常安全）
+        EXPECT_TRUE(ptr);
+        EXPECT_EQ(*ptr, 1);
+        EXPECT_GE(Counted::counter, before_obj_cnt);
+    }
+
+    // 所有 CountingDeleter 实例都应被析构
+    EXPECT_EQ(CountingDeleter::alive_count, 0);
+    // 关键断言：所有构造都对应一次析构 → 无泄漏
+    EXPECT_EQ(CountingDeleter::construct_count, CountingDeleter::destruct_count);
+}
+
+// 验证：reset_with_deleter 在调用前先分配资源（异常安全顺序）——
+// 通过重复注册异常路径，验证旧对象在异常抛出后引用计数仍保持正确
+TEST_F(GcPtrTest, ResetWithDeleter_PreservesOldObjectRefCount_OnException) {
+    Counted::counter = 0;
+
+    // 旧对象：由 ptr 单独持有，引用计数 = 1
+    GcPtr<Counted> ptr(make_gc<Counted>(111));
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 1);
+
+    // 创建另一个已注册对象，用于触发"重复注册"异常
+    auto other = make_gc<Counted>(999);
+    EXPECT_EQ(Counted::counter, 2);
+
+    int refcnt_before = GcPtrBase::count_references(ptr.get());
+
+    EXPECT_THROW({
+        auto counted_del = [](Counted* p) { delete p; };
+        // 这里会在 decref() 调用之前就抛出异常（因为修复后先做检查+分配再 decref）
+        ptr.reset_with_deleter(other.get(), counted_del, sizeof(Counted));
+    }, std::runtime_error);
+
+    // 异常后：旧对象必须仍然存活，引用计数与之前完全一致
+    EXPECT_EQ(Counted::counter, 2);
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 111);
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), refcnt_before);
+}
+
+// 验证：reset(T*) 委托给 reset_with_deleter 的正常路径，计数平衡
+TEST_F(GcPtrTest, ResetWithDeleter_PreservesObjectOnRepeatedReset) {
+    Counted::counter = 0;
+
+    {
+        GcPtr<Counted> ptr;
+        for (int i = 0; i < 20; ++i) {
+            ptr.reset(new Counted(i));
+            EXPECT_TRUE(ptr);
+            EXPECT_EQ(ptr->value, i);
+            EXPECT_EQ(Counted::counter, 1);
+        }
+    }
+
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
