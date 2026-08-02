@@ -464,9 +464,20 @@ public:
     }
 
     template <typename Deleter>
-    void reset_with_deleter(T* new_ptr, Deleter deleter, std::size_t real_size) {
+    void reset_with_deleter(T* new_ptr, Deleter&& deleter, std::size_t real_size) {
+        static_assert(std::is_invocable_r_v<void, std::decay_t<Deleter>, T*>,
+            "Deleter must be callable with T*");
+
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
+
+        // Bug 2 修复：先分配所有新资源，全部成功后再释放旧资源
+        // 避免 decref 已执行但分配失败导致：
+        //   - ref_count > 1 时 ptr_/cb_ 未清 + ref_count 已减 → Double Free
+        //   - new_ptr 裸指针未被清理 → 内存泄漏
+        //   - heap_d 分配成功但 cb 分配失败 → heap_d 泄漏
+        ControlBlock* new_cb = nullptr;
+        void* new_heap_d = nullptr;
 
         if (new_ptr) {
 #ifdef GPTR_THREAD
@@ -476,21 +487,41 @@ public:
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
                 throw std::runtime_error("Pointer already registered with GC");
             }
+
+            using DecayD = std::decay_t<Deleter>;
+            try {
+                // Deleter 参数是转发引用 (Deleter&&)，避免 move/copy 构造
+                // 在函数参数阶段（进入 try 块前）抛出异常导致 new_ptr 泄漏
+                new_heap_d = new DecayD(std::forward<Deleter>(deleter));
+            } catch (...) {
+                // heap_d 分配失败：删除 new_ptr 防止泄漏
+                delete new_ptr;
+                throw;
+            }
+            try {
+                new_cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    new_heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                // cb 分配失败：清理已分配的 heap_d 和 new_ptr
+                delete static_cast<DecayD*>(new_heap_d);
+                delete new_ptr;
+                throw;
+            }
         }
 
+        // 所有新资源分配成功，现在释放旧资源
         decref();
 
         if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
-            cb_ = cb;
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+            cb_ = new_cb;
             ptr_ = new_ptr;
-            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
+            GcPtrBase::register_gc_object(new_ptr, real_size, new_cb);
         } else {
             cb_ = nullptr;
             ptr_ = nullptr;
@@ -503,11 +534,24 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
             if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+                // Bug 1 修复：根据引用计数决定是否完全清理
+                // 先原子递减 ref_count，根据递减前的值判断
+                int prev_count = cb_->ref_count.fetch_sub(
+                    1, std::memory_order_acq_rel);
+                if (prev_count == 1) {
+                    // 最后一个引用：从 GC 中注销对象，销毁上下文并删除控制块
+                    // 但不调用 invoke_deleter——对象所有权交给调用者
+                    GcPtrBase::unregister_gc_object(old);
+                    if (cb_->destroy_ctx)
+                        cb_->destroy_ctx(cb_->deleter_ctx);
+                    delete cb_;
+                }
+                // prev_count > 1：仅递减引用计数，不触碰 gc_objects 和 cb_
+                // 其他共享引用仍持有该 cb_ 和对象，保持有效
             }
             ptr_ = nullptr;
             cb_ = nullptr;

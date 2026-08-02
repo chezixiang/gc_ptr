@@ -1637,6 +1637,169 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ================================================================
+// Bug 回归测试：release() 多引用下的 Use-After-Free / Double-Free
+// 原 Bug：release() 无条件 delete ControlBlock，当有多个引用时，
+// 其他引用的 cb_ 变成悬空指针，访问时 UAF，析构时 Double-Free。
+// ================================================================
+TEST_F(GcPtrTest, Release_WithMultipleOwners_KeepsOtherOwnersValid) {
+    Node::counter = 0;
+    {
+        auto p1 = make_gc<Node>();
+        EXPECT_EQ(Node::counter, 1);
+        GcPtr<Node> p2 = p1;             // ref_count = 2
+        GcPtr<Node> p3 = p2;             // ref_count = 3
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 3);
+
+        // 对 p1 调用 release()：只释放 p1 的引用，不影响 p2/p3
+        Node* raw = p1.release();
+        EXPECT_FALSE(p1);
+        EXPECT_EQ(p2.get(), raw);
+        EXPECT_EQ(p3.get(), raw);
+
+        // 其他引用仍有效
+        EXPECT_EQ(GcPtrBase::count_references(p2.get()), 2);
+        EXPECT_TRUE(p2);
+        EXPECT_TRUE(p3);
+
+        // 对 p2 再 release()：继续递减，不触碰 ControlBlock
+        (void)p2.release();
+        EXPECT_FALSE(p2);
+        EXPECT_EQ(GcPtrBase::count_references(p3.get()), 1);
+        EXPECT_TRUE(p3);
+    }
+    EXPECT_EQ(Node::counter, 0);
+}
+
+TEST_F(GcPtrTest, Release_WithMultipleOwners_OtherOwnerResetDestroysObject) {
+    Counted::counter = 0;
+    {
+        auto p1 = make_gc<Counted>(42);
+        GcPtr<Counted> p2 = p1;          // ref_count = 2
+        EXPECT_EQ(Counted::counter, 1);
+
+        (void)p1.release();               // ref_count 2 -> 1
+        EXPECT_FALSE(p1);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p2.get()), 1);
+
+        // p2 是唯一剩余引用，reset 应正确销毁对象
+        p2.reset();
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// ================================================================
+// Bug 回归测试：reset_with_deleter 异常安全
+// 原 Bug：decref() 先执行，然后分配失败抛出异常时：
+//   2A. ref_count == 1 → 旧对象已释放，new_ptr 裸指针泄漏
+//   2B. ref_count > 1 → ptr_/cb_ 仍指向旧对象，但 ref_count 已减 1
+//       → 析构时再次 decref → Double-Free
+//   2C. heap_d 分配成功但 cb 分配失败 → heap_d 泄漏
+// 修复：先分配所有新资源（heap_d + cb），全部成功后再 decref 旧资源；
+//       分配失败时立即 delete new_ptr 和已分配的 heap_d。
+// ================================================================
+struct ThrowingCtorDeleter {
+    static int throw_after_n;
+    static int constructed;
+    static void reset_counter() { constructed = 0; throw_after_n = 999999; }
+
+    ThrowingCtorDeleter() {
+        constructed++;
+        if (constructed >= throw_after_n) throw std::bad_alloc();
+    }
+    ThrowingCtorDeleter(const ThrowingCtorDeleter&) {
+        constructed++;
+        if (constructed >= throw_after_n) throw std::bad_alloc();
+    }
+    ThrowingCtorDeleter(ThrowingCtorDeleter&&) noexcept(false) {
+        // reset_with_deleter 内部 new DecayD(std::move(deleter)) 走此路径
+        constructed++;
+        if (constructed >= throw_after_n) throw std::bad_alloc();
+    }
+    void operator()(Counted* p) const { delete p; }
+};
+int ThrowingCtorDeleter::throw_after_n = 999999;
+int ThrowingCtorDeleter::constructed = 0;
+
+TEST_F(GcPtrTest, ResetWithDeleter_SingleOwner_AllocFail_DoesNotLeakNewPtr) {
+    // 2A 回归：ref_count == 1，decayD 构造抛出，new_ptr 应被删除
+    Counted::counter = 0;
+    ThrowingCtorDeleter::reset_counter();
+    ThrowingCtorDeleter::throw_after_n = 2;  // 默认构造 d=1, move 构造 DecayD=2 -> 抛
+
+    {
+        auto p1 = make_gc<Counted>(1);           // counter = 1
+        EXPECT_EQ(Counted::counter, 1);
+
+        Counted* new_raw = new Counted(999);     // counter = 2
+        EXPECT_EQ(Counted::counter, 2);
+
+        bool caught = false;
+        try {
+            ThrowingCtorDeleter d;               // constructed = 1
+            p1.reset_with_deleter(new_raw, std::move(d), sizeof(Counted));
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        EXPECT_TRUE(caught);
+
+        // 修复后：new_raw 已被删除，counter 回到 1（旧对象仍然活着）
+        // 修复方案是"先分配再 decref"，所以分配失败时旧对象仍然存在，decref 未执行
+        EXPECT_EQ(Counted::counter, 1);          // 旧对象活着，new_raw 已被删
+        EXPECT_TRUE(p1);                         // p1 仍指向旧对象
+        EXPECT_EQ(p1->value, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 1);
+    }
+    // p1 销毁后：旧对象应被正确删除，无泄漏
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, ResetWithDeleter_MultipleOwners_AllocFail_PreservesRefCount) {
+    // 2B 回归：ref_count > 1，decayD 构造抛出
+    // 修复前：decref 已执行 (ref 2->1) 但 ptr_ 仍指向旧对象
+    //         析构时再次 decref -> Double Free
+    // 修复后：分配失败时 decref 未执行，ref_count 保持为 2
+    Counted::counter = 0;
+    ThrowingCtorDeleter::reset_counter();
+    ThrowingCtorDeleter::throw_after_n = 2;
+
+    {
+        auto p1 = make_gc<Counted>(1);           // ref 1
+        {
+            GcPtr<Counted> p2 = p1;              // ref 2
+            EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+            EXPECT_EQ(Counted::counter, 1);
+
+            Counted* new_raw = new Counted(999); // counter = 2
+            bool caught = false;
+            try {
+                ThrowingCtorDeleter d;
+                p1.reset_with_deleter(new_raw, std::move(d), sizeof(Counted));
+            } catch (const std::bad_alloc&) {
+                caught = true;
+            }
+            EXPECT_TRUE(caught);
+
+            // 修复后：new_raw 被删（counter 回到 1），ref_count 仍是 2
+            EXPECT_EQ(Counted::counter, 1);
+            EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+            EXPECT_TRUE(p1);
+            EXPECT_EQ(p1->value, 1);
+            EXPECT_EQ(p1.get(), p2.get());
+        }
+        // p2 销毁：ref 2 -> 1（修复前：ref 被错误减为 1 然后 p2 销毁再减到 0 → p1 悬空）
+        // 这里 p1 应仍持有有效引用（ref=1），对象应仍活着
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_TRUE(p1);
+        EXPECT_EQ(p1->value, 1);
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 1);
+    }
+    // p1 销毁：ref 1 -> 0，应该正确释放（Double-Free / 泄漏都会被 ASan 捕获）
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
