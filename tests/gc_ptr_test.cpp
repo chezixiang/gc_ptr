@@ -1637,6 +1637,244 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ======================================================================
+// REGRESSION TESTS: Bug fixes post-commit correctness checks
+// ======================================================================
+
+struct ReleaseSharedBugObj {
+    static std::atomic<int> alive;
+    int value;
+    ReleaseSharedBugObj(int v) : value(v) { alive++; }
+    ~ReleaseSharedBugObj() { alive--; }
+};
+std::atomic<int> ReleaseSharedBugObj::alive{0};
+
+// Bug #1: release() with shared ownership must NOT prematurely delete cb_
+// (which would cause use-after-free in remaining GcPtr copies, leading to crash)
+TEST_F(GcPtrTest, Regression_ReleaseWithSharedOwnership_DoesNotCorruptOtherCopies) {
+    ReleaseSharedBugObj::alive = 0;
+
+    auto p1 = make_gc<ReleaseSharedBugObj>(42);
+    EXPECT_EQ(ReleaseSharedBugObj::alive, 1);
+    EXPECT_EQ(GcPtrBase::count_references(p1.get()), 1);
+    {
+        auto p2 = p1; // ref_count = 2
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+
+        ReleaseSharedBugObj* raw = p1.release();
+        // p1 should now be empty
+        EXPECT_FALSE(p1);
+        // raw pointer must still be valid (we own it now)
+        EXPECT_EQ(raw->value, 42);
+        EXPECT_EQ(ReleaseSharedBugObj::alive, 1);
+
+        // CRITICAL: p2 must still be fully functional
+        // In the buggy code, p2's cb_ was dangling after release() deleted it.
+        // Accessing p2 and then destroying it should not crash / UB.
+        EXPECT_TRUE(p2);
+        EXPECT_EQ(p2.get(), raw);
+        EXPECT_EQ(p2->value, 42);
+        EXPECT_EQ(GcPtrBase::count_references(p2.get()), 1);
+
+        // p2 going out of scope must correctly clean up cb_ via decref
+        // In buggy code, this would call decref on freed cb_ → crash/UAF
+    }
+
+    // After p2 destroyed and after we manually delete raw:
+    // Note: p2's decref still owns the object via GcPtr, so deleting raw
+    // while p2 (or other GcPtrs) hold it is double-free.
+    // The key invariant: after release, other GcPtrs still own the object
+    // (ref_count is decremented correctly), so they'll handle cleanup.
+    // The caller of release() must not also delete if other owners remain.
+
+    // Fix semantics: release() decrements ref_count without destroying object
+    // (returns raw ownership to caller). If other GcPtr copies exist, they
+    // retain shared ownership via their own references (ref_count > 0).
+    // In our test, after release: ref_count was 2, we decremented to 1.
+    // p2 holds the remaining reference, so p2's destruction will delete the
+    // object. We therefore must NOT also delete raw to avoid double-free.
+
+    // But we need to verify the object was destroyed by p2:
+    EXPECT_EQ(ReleaseSharedBugObj::alive, 0) << "p2 must have cleaned up on its destruction";
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Regression_ReleaseSoleOwner_CleansUpControlBlockButNotObject) {
+    ReleaseSharedBugObj::alive = 0;
+    {
+        auto ptr = make_gc<ReleaseSharedBugObj>(123);
+        EXPECT_EQ(ReleaseSharedBugObj::alive, 1);
+        ReleaseSharedBugObj* raw = ptr.release();
+        EXPECT_FALSE(ptr);
+        // Sole owner: after release, gc_objects entry + cb_ cleaned up
+        // but object NOT deleted (caller owns raw now)
+        EXPECT_EQ(ReleaseSharedBugObj::alive, 1);
+        EXPECT_EQ(raw->value, 123);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+        delete raw; // caller's responsibility
+        EXPECT_EQ(ReleaseSharedBugObj::alive, 0);
+    }
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Regression_ReleaseWithMultipleCopies_PreservesAllCopiesIntegrity) {
+    ReleaseSharedBugObj::alive = 0;
+    {
+        auto root = make_gc<ReleaseSharedBugObj>(7);
+        auto c1 = root;
+        auto c2 = root;
+        auto c3 = root;
+        EXPECT_EQ(GcPtrBase::count_references(root.get()), 4);
+        EXPECT_EQ(ReleaseSharedBugObj::alive, 1);
+
+        ReleaseSharedBugObj* raw = c2.release();
+        EXPECT_FALSE(c2);
+        EXPECT_EQ(GcPtrBase::count_references(root.get()), 3); // 4 - 1
+
+        // All remaining copies must work
+        EXPECT_TRUE(root);
+        EXPECT_TRUE(c1);
+        EXPECT_TRUE(c3);
+        EXPECT_EQ(root.get(), raw);
+        EXPECT_EQ(c1->value, 7);
+        EXPECT_EQ(c3.get(), raw);
+    } // root, c1, c3 destroyed → last one deletes
+    EXPECT_EQ(ReleaseSharedBugObj::alive, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+// Bug #2: reset_with_deleter must not destroy the old value if new allocation
+// throws. Otherwise ptr_/cb_ become dangling → double-delete/UAF on destruction.
+struct DeleterThrowsOnNew : public Counted {
+    static std::atomic<int> alive;
+    using Counted::Counted;
+    ~DeleterThrowsOnNew() { alive--; }
+};
+std::atomic<int> DeleterThrowsOnNew::alive{0};
+
+// Test via strong exception safety: old value must remain valid if
+// reset_with_deleter throws due to already-registered pointer.
+// In the buggy code, the check held the lock, released it, then called
+// decref (destroying old) BEFORE new registration. If a subsequent check
+// or operation throws, old is already gone.
+TEST_F(GcPtrTest, Regression_ResetWithDeleter_ThrowsPreservesOldObject) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(777);
+    EXPECT_EQ(Counted::counter, 1);
+
+    // Register another raw pointer elsewhere
+    Counted* already_registered_raw = new Counted(888);
+    GcPtr<Counted> other_owner(already_registered_raw);
+    EXPECT_EQ(Counted::counter, 2);
+
+    // Attempt to reset ptr to the already-registered raw pointer.
+    // This must throw, AND ptr must remain valid (holding original 777).
+    // Bug: decref was called before the final registration check, so old
+    // was destroyed before throw, leaving ptr in corrupt state.
+    EXPECT_THROW({
+        ptr.reset_with_deleter(already_registered_raw,
+            [](Counted* p) { delete p; }, sizeof(Counted));
+    }, std::runtime_error);
+
+    // After throw, ptr must still hold its original value unmodified
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 777);
+    EXPECT_EQ(Counted::counter, 2) << "Both objects must still be alive";
+
+    // Destroy the other owner first
+    other_owner.reset();
+    EXPECT_EQ(Counted::counter, 1) << "original ptr still alive";
+
+    // Now destroy ptr - original must be cleaned up exactly once
+    ptr.reset();
+    EXPECT_EQ(Counted::counter, 0) << "no double delete, no leak";
+}
+
+TEST_F(GcPtrTest, Regression_ResetWithDeleter_MultipleThrowAttemptsPreserveOldValue) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(101);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(ptr->value, 101);
+
+    Counted* blocking_raw = new Counted(202);
+    GcPtr<Counted> blocker(blocking_raw);
+
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_THROW({
+            ptr.reset_with_deleter(blocking_raw,
+                [](Counted* p) { delete p; }, sizeof(Counted));
+        }, std::runtime_error);
+        EXPECT_TRUE(ptr);
+        EXPECT_EQ(ptr->value, 101);
+        EXPECT_EQ(Counted::counter, 2);
+    }
+
+    blocker.reset();
+    ptr.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// Bug #3: TOCTOU in reset_with_deleter check vs registration.
+// Sequentially verify that the check-and-register now happen atomically
+// within the same lock scope.
+TEST_F(GcPtrTest, Regression_ResetWithDeleter_CheckAndRegistrationAreAtomic) {
+    Counted::counter = 0;
+    Counted* shared_raw = new Counted(31337);
+    GcPtr<Counted> first_owner(shared_raw);
+    EXPECT_EQ(Counted::counter, 1);
+
+    // Now attempt reset_with_deleter of another ptr to shared_raw.
+    // With the fix, the uniqueness check and registration happen inside
+    // the same lock scope as decref/commit, so we MUST correctly reject.
+    // (Before the fix, there was a window between check + registration
+    //  where another thread could slip in a registration.)
+    GcPtr<Counted> ptr = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 2);
+
+    EXPECT_THROW({
+        ptr.reset_with_deleter(shared_raw,
+            [](Counted* p) { delete p; }, sizeof(Counted));
+    }, std::runtime_error);
+
+    // ptr must remain valid (its original object intact)
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 1);
+    EXPECT_EQ(Counted::counter, 2);
+
+    first_owner.reset();
+    EXPECT_EQ(Counted::counter, 1);
+    ptr.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// Verify gc_object_map has no duplicate entries after the rejection attempt
+TEST_F(GcPtrTest, Regression_NoGcObjectMapLeaksAfterFailedResetWithDeleter) {
+    auto base_count = GcPtrBase::gc_object_count();
+
+    Counted* raw = new Counted(42);
+    GcPtr<Counted> owner(raw);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), base_count + 1);
+
+    GcPtr<Counted> victim = make_gc<Counted>(1);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), base_count + 2);
+
+    EXPECT_THROW({
+        victim.reset_with_deleter(raw, [](Counted* p) { delete p; }, sizeof(Counted));
+    }, std::runtime_error);
+
+    // Must still have exactly 2 objects (owner + victim's original)
+    EXPECT_EQ(GcPtrBase::gc_object_count(), base_count + 2)
+        << "Duplicate entry must NOT have been inserted into gc_objects";
+
+    owner.reset();
+    victim.reset();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), base_count);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
