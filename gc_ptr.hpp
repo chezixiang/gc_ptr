@@ -263,18 +263,27 @@ private:
             ctx.all_ptrs.erase(addr);
         }
 
+        // Phase A: invoke destructors on every garbage object. All ControlBlocks
+        // remain live during this phase so that nested destructor calls (from
+        // inner GcPtr members) can safely inspect ref_count / metadata without
+        // touching freed memory.
         std::vector<ControlBlock*> to_delete;
+        to_delete.reserve(garbage.size());
         for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
-                continue;
+            // These objects are provably unreachable via any root (mark-sweep
+            // proof), so internal ref_count values are irrelevant. The prior
+            // design CASed ref_count==1 first, which leaked objects when
+            // garbage was ordered such that a multi-referenced node was
+            // processed before its referrers: CAS failed, the node had
+            // already been erased from gc_objects, and nothing ever freed it.
             if (cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
             if (cb->destroy_ctx)
                 cb->destroy_ctx(cb->deleter_ctx);
             to_delete.push_back(cb);
         }
+        // Phase B: free ControlBlocks. Every object has already been destroyed,
+        // so no inner GcPtr destructors will run and dereference these CBs.
         for (auto* cb : to_delete) {
             delete cb;
         }
@@ -468,12 +477,45 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
+        using DecayD = std::decay_t<Deleter>;
+
+        // Phase 1: Allocate resources that can throw. If anything throws here,
+        // the original GcPtr state (ptr_, cb_, ref_count) remains untouched,
+        // providing the strong exception guarantee. Previously decref() ran
+        // before these allocations; if bad_alloc struck after decref and the
+        // old ref_count was > 1, ptr_/cb_ still pointed to the object but
+        // ref_count was undercounted, leading to use-after-free when the last
+        // parallel reference destroyed the object.
+        DecayD* heap_d = nullptr;
+        ControlBlock* cb = nullptr;
         if (new_ptr) {
+            heap_d = new DecayD(std::move(deleter));
+            try {
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
+        }
+
+        // Phase 2: Mutate internal state. Nothing below should throw in a way
+        // that leaves inconsistent state.
 #ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
+        if (new_ptr) {
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
+                // Roll back Phase 1: destroy the freshly built ControlBlock.
+                if (cb) {
+                    if (cb->destroy_ctx)
+                        cb->destroy_ctx(cb->deleter_ctx);
+                    delete cb;
+                }
                 throw std::runtime_error("Pointer already registered with GC");
             }
         }
@@ -481,13 +523,6 @@ public:
         decref();
 
         if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
@@ -502,18 +537,33 @@ public:
 
     [[nodiscard]] T* release() {
         T* old = ptr_;
-        if (old) {
-            GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
-            }
-            ptr_ = nullptr;
-            cb_ = nullptr;
-            GcPtrBase::unregister_gcptr(this);
-            GcPtrBase::register_gcptr(this, nullptr);
+        if (!old)
+            return nullptr;
+        // Refuse to release a shared object: release() transfers ownership of
+        // the bare pointer out of GC management, which is only valid when *this
+        // is the sole reference. Otherwise other GcPtrs would keep a dangling
+        // ControlBlock pointer (use-after-free) leading to crashes/corruption.
+        const int refs = cb_ ? cb_->ref_count.load(std::memory_order_acquire) : 0;
+        if (refs > 1) {
+            throw std::runtime_error(
+                "GcPtr::release() called on shared object (ref_count > 1). "
+                "Use reset() to drop only this reference, or ensure sole ownership "
+                "before releasing the raw pointer.");
         }
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        // Sole ownership confirmed: detach the object from GC management.
+        GcPtrBase::unregister_gc_object(old);
+        if (cb_) {
+            if (cb_->destroy_ctx)
+                cb_->destroy_ctx(cb_->deleter_ctx);
+            delete cb_;
+        }
+        ptr_ = nullptr;
+        cb_ = nullptr;
+        GcPtrBase::unregister_gcptr(this);
+        GcPtrBase::register_gcptr(this, nullptr);
         return old;
     }
 
@@ -596,11 +646,17 @@ private:
                 ptr_ = nullptr;
                 return;
             }
+            // Detach from GC *before* invoking the user deleter. If the
+            // deleter re-enters GcPtrBase::collect() (either directly or via
+            // a nested destructor), the object must not be visible in
+            // gc_objects anymore. Otherwise the recursive collect() would
+            // treat it as unreachable garbage and invoke the deleter again,
+            // causing a double-free / re-destruction.
+            GcPtrBase::unregister_gc_object(cb_->object);
             if (cb_->invoke_deleter)
                 cb_->invoke_deleter(cb_->object, cb_->deleter_ctx);
             if (cb_->destroy_ctx)
                 cb_->destroy_ctx(cb_->deleter_ctx);
-            GcPtrBase::unregister_gc_object(cb_->object);
             delete cb_;
             cb_ = nullptr;
             ptr_ = nullptr;

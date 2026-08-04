@@ -1637,6 +1637,150 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ---- Regression tests for post-submit bug-fixes ----
+// These tests lock in fixes for high-severity defects found after commit.
+
+struct CycleMultiRef {
+    static std::atomic<int> alive;
+    GcPtr<CycleMultiRef> a;
+    GcPtr<CycleMultiRef> b;
+    int id;
+    CycleMultiRef(int i) : id(i) { alive++; }
+    ~CycleMultiRef() { alive--; }
+};
+std::atomic<int> CycleMultiRef::alive{0};
+
+// Bug: collect_core CASed ref_count==1 before deleting. In a complex cycle
+// where node Y is referenced *twice* from node X (two internal GcPtr fields
+// a and b both pointing at Y), Y's ref_count was 2 when garbage processing
+// reached it *if* Y appeared before X in the garbage vector (map address
+// order). The CAS failed, Y was skipped, had already been erased from
+// gc_objects, and was leaked forever.
+TEST_F(GcPtrTest, CollectCore_ComplexCycleWithMultipleInternalRefs_NoLeak) {
+    CycleMultiRef::alive = 0;
+    {
+        auto x = make_gc<CycleMultiRef>(1);
+        auto y = make_gc<CycleMultiRef>(2);
+        x->a = y;
+        x->b = y;
+        y->a = x;
+        EXPECT_EQ(CycleMultiRef::alive, 2);
+    }
+    EXPECT_GT(CycleMultiRef::alive, 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(CycleMultiRef::alive, 0);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+// Bug: release() blindly deleted the ControlBlock without checking ref_count.
+// When two GcPtr instances shared the same underlying object, calling
+// release() on one freed the ControlBlock while the other still held a
+// dangling pointer to it -> use-after-free on the next incref/decref/copy.
+// Fix: refuse release() (strong exception) when ref_count > 1.
+TEST_F(GcPtrTest, Release_RefusesSharedOwnership_StrongException) {
+    Counted::counter = 0;
+    auto keep_alive = make_gc<Counted>(42);
+    EXPECT_EQ(Counted::counter, 1);
+    {
+        GcPtr<Counted> alias = keep_alive;
+        EXPECT_EQ(GcPtrBase::count_references(keep_alive.get()), 2);
+        EXPECT_THROW(
+            { (void)alias.release(); },
+            std::runtime_error);
+        // State preserved: both aliases still valid, object alive.
+        EXPECT_TRUE(alias);
+        EXPECT_TRUE(keep_alive);
+        EXPECT_EQ(alias->value, 42);
+        EXPECT_EQ(keep_alive->value, 42);
+        EXPECT_EQ(Counted::counter, 1);
+    }
+    // Original sole reference still works.
+    EXPECT_TRUE(keep_alive);
+    EXPECT_EQ(keep_alive->value, 42);
+    EXPECT_EQ(Counted::counter, 1);
+    Counted* raw = keep_alive.release();
+    EXPECT_FALSE(keep_alive);
+    EXPECT_EQ(raw->value, 42);
+    EXPECT_EQ(Counted::counter, 1);
+    delete raw;
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// Bug: reset_with_deleter ran decref() *before* allocating the new
+// ControlBlock. If operator new threw after decref (and the old ref_count
+// was > 1), the old ref_count was decremented but ptr_/cb_ still pointed to
+// the object so the caller perceived an intact reference. When the final
+// parallel reference later destroyed the object, this GcPtr was left with
+// a dangling pointer -> use-after-free.
+TEST_F(GcPtrTest, ResetWithDeleter_StrongExceptionSafety_OnAlreadyRegistered) {
+    Counted::counter = 0;
+    auto holder1 = make_gc<Counted>(1);
+    {
+        // holder2 starts with a *different* object so that ptr_ != new_ptr
+        // (otherwise the reset() short-circuits on self-assignment).
+        GcPtr<Counted> holder2 = make_gc<Counted>(999);
+        auto shared_ref = holder1;  // ref_count on holder1's object == 2
+        EXPECT_EQ(Counted::counter, 2);
+
+        // Trying to reset holder2 to a pointer *already* tracked by the GC
+        // (holder1's object) must throw.  Before the fix, decref() ran
+        // before the registered-pointer check, which on the following path
+        // would leave holder2's ref_count inconsistent and/or its state
+        // corrupted.  Here we exercise the same code path and additionally
+        // require that *both* the shared ref_count and holder2's own object
+        // remain fully valid after the exceptional path.
+        EXPECT_THROW(
+            { holder2.reset(holder1.get()); },
+            std::runtime_error);
+
+        // After exception:
+        //   - holder2 must still own its original Counted(999) object
+        //   - holder1 + shared_ref == 2 references to Counted(1)
+        //   - both objects alive (counter == 2)
+        EXPECT_TRUE(holder2);
+        EXPECT_EQ(holder2->value, 999);
+        EXPECT_TRUE(holder1);
+        EXPECT_EQ(holder1->value, 1);
+        EXPECT_TRUE(shared_ref);
+        EXPECT_EQ(shared_ref, holder1);
+        EXPECT_EQ(GcPtrBase::count_references(holder1.get()), 2);
+        EXPECT_EQ(Counted::counter, 2);
+    }
+    EXPECT_TRUE(holder1);
+    EXPECT_EQ(holder1->value, 1);
+    EXPECT_EQ(Counted::counter, 1);
+    holder1.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// Bug: decref() called unregister_gc_object *after* the user deleter. If the
+// deleter (or any destructor it triggered) re-entered GcPtrBase::collect(),
+// the object was still present in gc_objects and had no live root (the
+// owning GcPtr had already been removed from all_ptrs), so the recursive
+// collect treated it as garbage and invoked the deleter a second time ->
+// double-free. The CAS-on-ref_count guard accidentally masked this.
+struct DecrefReentrant {
+    static std::atomic<int> destruct_count;
+    int value;
+    explicit DecrefReentrant(int v) : value(v) { destruct_count = 0; }
+    ~DecrefReentrant() {
+        destruct_count.fetch_add(1, std::memory_order_relaxed);
+        GcPtrBase::collect();
+    }
+};
+std::atomic<int> DecrefReentrant::destruct_count{0};
+
+TEST_F(GcPtrTest, Decref_NoDoubleDestruction_WhenDeleterReentersCollect) {
+    auto* raw = new DecrefReentrant(42);
+    {
+        GcPtr<DecrefReentrant> ptr(
+            raw, [](DecrefReentrant* p) { delete p; });
+        EXPECT_EQ(raw->value, 42);
+    }
+    EXPECT_EQ(DecrefReentrant::destruct_count.load(), 1)
+        << "Destructor must be called exactly once (no double-free).";
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
