@@ -483,11 +483,17 @@ public:
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
             auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            ControlBlock* cb = nullptr;
+            try {
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
@@ -503,6 +509,28 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+            if (cb_ && cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+                GcPtrBase::unregister_gcptr(this);
+                GcPtrBase::register_gcptr(this, nullptr);
+                cb_ = nullptr;
+                ptr_ = nullptr;
+                return nullptr;
+            }
+            GcPtrBase::unregister_gcptr(this);
+            if (gc_get_context().gc_in_progress.load(std::memory_order_acquire)) {
+                cb_->ref_count.store(1, std::memory_order_release);
+                GcPtrBase::unregister_gc_object(old);
+                cb_->invoke_deleter = nullptr;
+                cb_->destroy_ctx = nullptr;
+                cb_->deleter_ctx = nullptr;
+                cb_ = nullptr;
+                ptr_ = nullptr;
+                GcPtrBase::register_gcptr(this, nullptr);
+                return old;
+            }
             GcPtrBase::unregister_gc_object(old);
             if (cb_) {
                 if (cb_->destroy_ctx)
@@ -511,7 +539,6 @@ public:
             }
             ptr_ = nullptr;
             cb_ = nullptr;
-            GcPtrBase::unregister_gcptr(this);
             GcPtrBase::register_gcptr(this, nullptr);
         }
         return old;
@@ -574,8 +601,8 @@ public:
     }
 
 private:
-    T* ptr_;
-    ControlBlock* cb_;
+    T* ptr_ = nullptr;
+    ControlBlock* cb_ = nullptr;
 
     void incref() {
         if (cb_)

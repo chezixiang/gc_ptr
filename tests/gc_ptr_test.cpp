@@ -256,6 +256,22 @@ struct ThrowInConstructor {
 };
 std::atomic<int> ThrowInConstructor::throw_count{0};
 
+struct ThrowInConstructor2 {
+    static std::atomic<int> constructed_count;
+    ThrowInConstructor2() { constructed_count++; throw std::runtime_error("test"); }
+    ~ThrowInConstructor2() { constructed_count--; }
+};
+std::atomic<int> ThrowInConstructor2::constructed_count{0};
+
+struct ThrowInConstructor3 {
+    static std::atomic<int> alive_count;
+    int value;
+    ThrowInConstructor3() { alive_count++; value = 0; }
+    explicit ThrowInConstructor3(int v) { alive_count++; value = v; throw std::runtime_error("test"); }
+    ~ThrowInConstructor3() { alive_count--; }
+};
+std::atomic<int> ThrowInConstructor3::alive_count{0};
+
 TEST_F(GcPtrTest, Should_HandleExceptionInConstructor) {
     ThrowInConstructor::throw_count = 0;
     EXPECT_THROW({
@@ -1636,6 +1652,85 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     cb->invoke_deleter(cb->object, cb->deleter_ctx);
     delete cb;
 }
+
+TEST_F(GcPtrTest, Should_HandleReleaseWithSharedReferences) {
+    Counted::counter = 0;
+    auto ptr1 = make_gc<Counted>(42);
+    GcPtr<Counted> ptr2(ptr1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+    Counted* raw = ptr1.release();
+    EXPECT_EQ(raw, nullptr);
+    EXPECT_FALSE(ptr1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 1);
+
+    ptr2.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_CrashFreeWhenInPlaceConstructorThrows) {
+    ThrowInConstructor2::constructed_count = 0;
+    EXPECT_THROW({
+        auto ptr = make_gc<ThrowInConstructor2>();
+    }, std::runtime_error);
+    EXPECT_EQ(ThrowInConstructor2::constructed_count, 1);
+}
+
+TEST_F(GcPtrTest, Should_CrashFreeWhenPointerConstructorThrows) {
+    ThrowInConstructor3::alive_count = 0;
+    EXPECT_THROW({
+        GcPtr<ThrowInConstructor3> ptr(new ThrowInConstructor3(99));
+    }, std::runtime_error);
+    EXPECT_EQ(ThrowInConstructor3::alive_count, 1);
+}
+
+#ifdef GPTR_THREAD
+
+TEST_F(GcPtrTest, Should_HandleReleaseWhileGcInProgress) {
+    Counted::counter = 0;
+    auto ptr1 = make_gc<Counted>(42);
+    GcPtr<Counted> ptr2(ptr1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+    gc_get_context().gc_in_progress.store(true, std::memory_order_release);
+
+    Counted* raw = ptr1.release();
+    EXPECT_EQ(raw, nullptr);
+    EXPECT_FALSE(ptr1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 1);
+
+    gc_get_context().gc_in_progress.store(false, std::memory_order_release);
+    GcPtrBase::collect();
+
+    ptr2.reset();
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_HandleReleaseWithLastRefWhileGcInProgress) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(42);
+    EXPECT_EQ(Counted::counter, 1);
+
+    gc_get_context().gc_in_progress.store(true, std::memory_order_release);
+
+    Counted* raw = ptr.release();
+    EXPECT_TRUE(raw);
+    EXPECT_FALSE(ptr);
+    EXPECT_EQ(Counted::counter, 1);
+
+    gc_get_context().gc_in_progress.store(false, std::memory_order_release);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::count_references(raw), 0);
+
+    delete raw;
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+#endif
 
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
