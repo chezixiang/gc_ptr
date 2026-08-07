@@ -1378,6 +1378,97 @@ TEST_F(GcPtrTest, Should_AvoidRace_DuringMoveConstructionUnderConcurrentGc) {
     GcPtrBase::collect();
 }
 
+TEST_F(GcPtrTest, Should_NotCrashWhenLastReferenceDestroyedConcurrentlyWithCopy) {
+    Counted::counter = 0;
+
+    std::atomic<bool> start{false};
+    std::atomic<bool> error{false};
+    std::atomic<int> successful_copies{0};
+
+    const int num_threads = 6;
+    const int ops_per_thread = 2000;
+
+    std::vector<std::thread> threads;
+
+    for (int i = 0; i < num_threads; ++i) {
+        threads.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int j = 0; j < ops_per_thread; ++j) {
+                auto obj = make_gc<Counted>(j);
+                GcPtr<Counted> copy(obj);
+                if (!copy || copy.get() != obj.get()) {
+                    error.store(true, std::memory_order_release);
+                } else {
+                    successful_copies.fetch_add(1, std::memory_order_relaxed);
+                }
+                obj.reset();
+                copy.reset();
+            }
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+
+    for (auto& t : threads) t.join();
+
+    EXPECT_FALSE(error.load());
+    EXPECT_GE(successful_copies.load(), 0);
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_HandleConcurrentLastReferenceDestruction) {
+    Counted::counter = 0;
+
+    std::atomic<bool> start{false};
+    std::atomic<bool> error{false};
+    std::atomic<int> completed_iterations{0};
+
+    const int num_iterations = 500;
+
+    for (int iter = 0; iter < num_iterations; ++iter) {
+        auto obj = make_gc<Counted>(iter);
+        Counted* raw = obj.get();
+
+        std::thread destroy_thread([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            obj.reset();
+        });
+
+        std::thread copy_thread([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            GcPtr<Counted> copy(obj);
+            if (copy && copy.get() != raw) {
+                error.store(true, std::memory_order_release);
+            }
+            if (copy && copy->value != iter) {
+                error.store(true, std::memory_order_release);
+            }
+        });
+
+        start.store(true, std::memory_order_release);
+        destroy_thread.join();
+        copy_thread.join();
+        start.store(false);
+
+        if (error.load()) {
+            break;
+        }
+        completed_iterations.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    EXPECT_FALSE(error.load());
+    EXPECT_EQ(completed_iterations.load(), num_iterations);
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 #endif
 
 TEST_F(GcPtrTest, Should_HandleMultipleThrowingDeletersInCollect) {

@@ -405,13 +405,22 @@ public:
     explicit GcPtr(T* p)
         : GcPtr(p, [](T* ptr) { delete ptr; }, sizeof(T)) {}
 
-    GcPtr(const GcPtr& other) : ptr_(other.ptr_), cb_(other.cb_) {
+    GcPtr(const GcPtr& other) {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        ptr_ = other.ptr_;
+        cb_ = other.cb_;
         incref();
         GcPtrBase::register_gcptr(this, cb_);
     }
 
-    GcPtr(GcPtr&& other) noexcept
-        : ptr_(other.ptr_), cb_(other.cb_) {
+    GcPtr(GcPtr&& other) noexcept {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        ptr_ = other.ptr_;
+        cb_ = other.cb_;
         other.ptr_ = nullptr;
         other.cb_ = nullptr;
         GcPtrBase::register_gcptr(this, cb_);
@@ -422,6 +431,9 @@ public:
     GcPtr& operator=(const GcPtr& other) {
         if (this == &other)
             return *this;
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         decref();
         ptr_ = other.ptr_;
         cb_ = other.cb_;
@@ -434,6 +446,9 @@ public:
     GcPtr& operator=(GcPtr&& other) noexcept {
         if (this == &other)
             return *this;
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         decref();
         ptr_ = other.ptr_;
         cb_ = other.cb_;
@@ -578,17 +593,21 @@ private:
     ControlBlock* cb_;
 
     void incref() {
-        if (cb_)
+        if (cb_) {
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
             cb_->ref_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void decref() {
         if (!cb_)
             return;
-        if (cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
 #ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
+        if (cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             GcPtrBase::unregister_gcptr(this);
             if (gc_get_context().gc_in_progress.load(std::memory_order_acquire)) {
                 cb_->ref_count.store(1, std::memory_order_release);
