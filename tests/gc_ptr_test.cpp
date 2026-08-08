@@ -1637,6 +1637,92 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_ThrowOnReleaseOfSharedPointer) {
+    Counted::counter = 0;
+    auto ptr1 = make_gc<Counted>(42);
+    GcPtr<Counted> ptr2(ptr1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+
+    EXPECT_THROW({
+        (void)ptr1.release();
+    }, std::runtime_error);
+
+    EXPECT_EQ(GcPtrBase::count_references(ptr1.get()), 2);
+    EXPECT_EQ(Counted::counter, 1);
+
+    ptr1.reset();
+    ptr2.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_StillReleaseWhenSoleOwnerAfterSharedReleaseAttempt) {
+    Counted::counter = 0;
+    auto ptr1 = make_gc<Counted>(42);
+    GcPtr<Counted> ptr2(ptr1);
+
+    ptr1.reset();
+    EXPECT_EQ(GcPtrBase::count_references(ptr2.get()), 1);
+
+    Counted* raw = ptr2.release();
+    EXPECT_EQ(raw->value, 42);
+    EXPECT_EQ(Counted::counter, 1);
+    delete raw;
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_PreserveStateOnResetWithDeleterConstructionFailure) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(42);
+    int initial_count = Counted::counter;
+    EXPECT_EQ(initial_count, 1);
+
+    auto shared = ptr;
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 2);
+
+    Counted* new_raw = new Counted(99);
+
+    struct ThrowingMoveDeleter {
+        bool throw_on_move;
+        ThrowingMoveDeleter(bool t = false) : throw_on_move(t) {}
+        ThrowingMoveDeleter(const ThrowingMoveDeleter& other)
+            : throw_on_move(other.throw_on_move) {}
+        ThrowingMoveDeleter(ThrowingMoveDeleter&& other) {
+            if (other.throw_on_move) {
+                throw std::runtime_error("simulated allocation failure");
+            }
+            throw_on_move = other.throw_on_move;
+        }
+        void operator()(Counted* p) const { delete p; }
+    };
+
+    ThrowingMoveDeleter deleter(true);
+    EXPECT_THROW({
+        ptr.reset_with_deleter(new_raw, deleter, sizeof(Counted));
+    }, std::runtime_error);
+
+    EXPECT_EQ(GcPtrBase::count_references(ptr.get()), 2);
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 42);
+
+    delete new_raw;
+}
+
+TEST_F(GcPtrTest, Should_PreserveStateOnResetWithDeleterDoubleRegistration) {
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(42);
+
+    Counted* p2 = new Counted(2);
+    GcPtr<Counted> owner(p2);
+
+    EXPECT_THROW({
+        ptr.reset_with_deleter(p2, [](Counted* p) { delete p; }, sizeof(Counted));
+    }, std::runtime_error);
+
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 42);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
