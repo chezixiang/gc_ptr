@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <new>
 #include <set>
 #include <stdexcept>
@@ -405,13 +406,23 @@ public:
     explicit GcPtr(T* p)
         : GcPtr(p, [](T* ptr) { delete ptr; }, sizeof(T)) {}
 
-    GcPtr(const GcPtr& other) : ptr_(other.ptr_), cb_(other.cb_) {
+    GcPtr(const GcPtr& other) : ptr_(nullptr), cb_(nullptr) {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        ptr_ = other.ptr_;
+        cb_ = other.cb_;
         incref();
         GcPtrBase::register_gcptr(this, cb_);
     }
 
     GcPtr(GcPtr&& other) noexcept
-        : ptr_(other.ptr_), cb_(other.cb_) {
+        : ptr_(nullptr), cb_(nullptr) {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        ptr_ = other.ptr_;
+        cb_ = other.cb_;
         other.ptr_ = nullptr;
         other.cb_ = nullptr;
         GcPtrBase::register_gcptr(this, cb_);
@@ -422,11 +433,14 @@ public:
     GcPtr& operator=(const GcPtr& other) {
         if (this == &other)
             return *this;
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        GcPtrBase::unregister_gcptr(this);
         decref();
         ptr_ = other.ptr_;
         cb_ = other.cb_;
         incref();
-        GcPtrBase::unregister_gcptr(this);
         GcPtrBase::register_gcptr(this, cb_);
         return *this;
     }
@@ -434,6 +448,10 @@ public:
     GcPtr& operator=(GcPtr&& other) noexcept {
         if (this == &other)
             return *this;
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+        GcPtrBase::unregister_gcptr(this);
         decref();
         ptr_ = other.ptr_;
         cb_ = other.cb_;
@@ -441,21 +459,26 @@ public:
         other.cb_ = nullptr;
         GcPtrBase::unregister_gcptr(&other);
         GcPtrBase::register_gcptr(&other, nullptr);
-        GcPtrBase::unregister_gcptr(this);
         GcPtrBase::register_gcptr(this, cb_);
         return *this;
     }
 
     ~GcPtr() {
-        decref();
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         GcPtrBase::unregister_gcptr(this);
+        decref();
     }
 
     void reset() {
-        decref();
-        ptr_ = nullptr;
-        cb_ = nullptr;
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         GcPtrBase::unregister_gcptr(this);
+        decref();
+        cb_ = nullptr;
+        ptr_ = nullptr;
         GcPtrBase::register_gcptr(this, nullptr);
     }
 
@@ -465,19 +488,20 @@ public:
 
     template <typename Deleter>
     void reset_with_deleter(T* new_ptr, Deleter deleter, std::size_t real_size) {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
         if (new_ptr) {
-#ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
-#endif
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
                 throw std::runtime_error("Pointer already registered with GC");
             }
         }
 
+        GcPtrBase::unregister_gcptr(this);
         decref();
 
         if (new_ptr) {
@@ -501,6 +525,9 @@ public:
     }
 
     [[nodiscard]] T* release() {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         T* old = ptr_;
         if (old) {
             GcPtrBase::unregister_gc_object(old);
@@ -518,6 +545,9 @@ public:
     }
 
     void swap(GcPtr& other) noexcept {
+#ifdef GPTR_THREAD
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
         std::swap(ptr_, other.ptr_);
         std::swap(cb_, other.cb_);
         GcPtrBase::unregister_gcptr(this);
@@ -578,30 +608,57 @@ private:
     ControlBlock* cb_;
 
     void incref() {
-        if (cb_)
+        if (cb_) {
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
             cb_->ref_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void decref() {
         if (!cb_)
             return;
-        if (cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        ControlBlock* target = cb_;
+        bool should_delete = false;
+        bool gc_was_in_progress = false;
+
+        {
 #ifdef GPTR_THREAD
             std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
-            GcPtrBase::unregister_gcptr(this);
-            if (gc_get_context().gc_in_progress.load(std::memory_order_acquire)) {
-                cb_->ref_count.store(1, std::memory_order_release);
-                cb_ = nullptr;
-                ptr_ = nullptr;
-                return;
+            int cur = target->ref_count.load(std::memory_order_acquire);
+            while (true) {
+                if (cur <= 1) {
+                    if (target->ref_count.compare_exchange_weak(cur, 0,
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        if (gc_get_context().gc_in_progress.load(std::memory_order_acquire)) {
+                            target->ref_count.store(1, std::memory_order_release);
+                            gc_was_in_progress = true;
+                        } else {
+                            should_delete = true;
+                        }
+                        break;
+                    }
+                } else {
+                    int next = cur - 1;
+                    if (target->ref_count.compare_exchange_weak(cur, next,
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        break;
+                    }
+                }
             }
-            if (cb_->invoke_deleter)
-                cb_->invoke_deleter(cb_->object, cb_->deleter_ctx);
-            if (cb_->destroy_ctx)
-                cb_->destroy_ctx(cb_->deleter_ctx);
-            GcPtrBase::unregister_gc_object(cb_->object);
-            delete cb_;
+        }
+
+        if (should_delete) {
+            if (target->invoke_deleter)
+                target->invoke_deleter(target->object, target->deleter_ctx);
+            if (target->destroy_ctx)
+                target->destroy_ctx(target->deleter_ctx);
+            GcPtrBase::unregister_gc_object(target->object);
+            delete target;
+        }
+        if (should_delete || gc_was_in_progress) {
             cb_ = nullptr;
             ptr_ = nullptr;
         }
