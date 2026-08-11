@@ -1637,6 +1637,209 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+struct RefCountLeakTest {
+    static std::atomic<int> counter;
+    int value;
+    RefCountLeakTest(int v) : value(v) { counter++; }
+    ~RefCountLeakTest() { counter--; }
+};
+std::atomic<int> RefCountLeakTest::counter{0};
+
+struct ThrowingDeleter {
+    static bool should_throw_on_copy;
+    int* counter;
+    ThrowingDeleter(int* c) : counter(c) {}
+    ThrowingDeleter(const ThrowingDeleter& other) {
+        if (should_throw_on_copy)
+            throw std::runtime_error("throwing deleter copy");
+        counter = other.counter;
+    }
+    void operator()(RefCountLeakTest* p) const {
+        (*counter)++;
+        delete p;
+    }
+};
+bool ThrowingDeleter::should_throw_on_copy = false;
+
+TEST_F(GcPtrTest, Should_NotLeakRefCountWhenResetWithDeleterThrows) {
+    RefCountLeakTest::counter = 0;
+    ThrowingDeleter::should_throw_on_copy = false;
+
+    auto obj1 = make_gc<RefCountLeakTest>(1);
+    GcPtr<RefCountLeakTest> shared(obj1);
+    EXPECT_EQ(RefCountLeakTest::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(obj1.get()), 2);
+
+    auto* new_raw = new RefCountLeakTest(2);
+    int delete_count = 0;
+    ThrowingDeleter deleter(&delete_count);
+
+    ThrowingDeleter::should_throw_on_copy = true;
+    EXPECT_THROW({
+        obj1.reset_with_deleter(new_raw, deleter, sizeof(RefCountLeakTest));
+    }, std::runtime_error);
+    ThrowingDeleter::should_throw_on_copy = false;
+
+    EXPECT_EQ(RefCountLeakTest::counter, 2);
+    EXPECT_EQ(GcPtrBase::count_references(obj1.get()), 2);
+    EXPECT_TRUE(obj1);
+    EXPECT_EQ(obj1->value, 1);
+    EXPECT_TRUE(shared);
+    EXPECT_EQ(shared->value, 1);
+
+    delete new_raw;
+}
+
+TEST_F(GcPtrTest, Should_NotLeakRefCountOnNormalResetWithDeleter) {
+    RefCountLeakTest::counter = 0;
+
+    auto obj1 = make_gc<RefCountLeakTest>(1);
+    GcPtr<RefCountLeakTest> shared(obj1);
+    EXPECT_EQ(RefCountLeakTest::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(obj1.get()), 2);
+
+    auto* new_raw = new RefCountLeakTest(2);
+    int delete_count = 0;
+    ThrowingDeleter::should_throw_on_copy = false;
+
+    obj1.reset_with_deleter(new_raw, ThrowingDeleter(&delete_count), sizeof(RefCountLeakTest));
+
+    EXPECT_EQ(RefCountLeakTest::counter, 2);
+    EXPECT_EQ(GcPtrBase::count_references(obj1.get()), 1);
+    EXPECT_TRUE(obj1);
+    EXPECT_EQ(obj1->value, 2);
+    EXPECT_TRUE(shared);
+    EXPECT_EQ(shared->value, 1);
+    EXPECT_EQ(GcPtrBase::count_references(shared.get()), 1);
+
+    shared.reset();
+    EXPECT_EQ(RefCountLeakTest::counter, 1);
+    obj1.reset();
+    EXPECT_EQ(RefCountLeakTest::counter, 0);
+}
+
+struct GcPtrInvalidationTest {
+    static std::atomic<int> counter;
+    int value;
+    GcPtr<GcPtrInvalidationTest> inner;
+    GcPtrInvalidationTest(int v) : value(v) { counter++; }
+    ~GcPtrInvalidationTest() { counter--; }
+};
+std::atomic<int> GcPtrInvalidationTest::counter{0};
+
+TEST_F(GcPtrTest, Should_CollectCyclicReferencesAndInvalidateInnerGcPtrs) {
+    GcPtrInvalidationTest::counter = 0;
+
+    GcPtr<GcPtrInvalidationTest> survivor;
+
+    {
+        auto a = make_gc<GcPtrInvalidationTest>(1);
+        auto b = make_gc<GcPtrInvalidationTest>(2);
+        a->inner = b;
+        b->inner = a;
+        EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+        EXPECT_EQ(GcPtrBase::count_references(a.get()), 2);
+        EXPECT_EQ(GcPtrBase::count_references(b.get()), 2);
+
+        survivor = a;
+    }
+
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    EXPECT_TRUE(survivor);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    EXPECT_TRUE(survivor);
+    EXPECT_EQ(survivor->value, 1);
+}
+
+TEST_F(GcPtrTest, Should_CollectDetachedCyclesAndInvalidateInnerGcPtrs) {
+    GcPtrInvalidationTest::counter = 0;
+
+    {
+        auto a = make_gc<GcPtrInvalidationTest>(1);
+        auto b = make_gc<GcPtrInvalidationTest>(2);
+        a->inner = b;
+        b->inner = a;
+        EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    }
+
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_HandleNestedDetachedCycles) {
+    GcPtrInvalidationTest::counter = 0;
+
+    {
+        auto a = make_gc<GcPtrInvalidationTest>(1);
+        auto b = make_gc<GcPtrInvalidationTest>(2);
+        auto c = make_gc<GcPtrInvalidationTest>(3);
+        a->inner = b;
+        b->inner = c;
+        c->inner = a;
+        EXPECT_EQ(GcPtrInvalidationTest::counter, 3);
+    }
+
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 3);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_NotCollectLiveReferencedObjects) {
+    GcPtrInvalidationTest::counter = 0;
+
+    GcPtr<GcPtrInvalidationTest> external_ref;
+
+    {
+        auto a = make_gc<GcPtrInvalidationTest>(1);
+        auto b = make_gc<GcPtrInvalidationTest>(2);
+        a->inner = b;
+        b->inner = a;
+        EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+
+        external_ref = b;
+    }
+
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    EXPECT_TRUE(external_ref);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    EXPECT_TRUE(external_ref);
+}
+
+TEST_F(GcPtrTest, Should_SafelyHandleMultipleCollectCycles) {
+    GcPtrInvalidationTest::counter = 0;
+
+    {
+        auto a = make_gc<GcPtrInvalidationTest>(1);
+        auto b = make_gc<GcPtrInvalidationTest>(2);
+        a->inner = b;
+        b->inner = a;
+        EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    }
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 0);
+
+    {
+        auto a = make_gc<GcPtrInvalidationTest>(10);
+        auto b = make_gc<GcPtrInvalidationTest>(20);
+        a->inner = b;
+        b->inner = a;
+        EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+    }
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 2);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrInvalidationTest::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

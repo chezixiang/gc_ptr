@@ -127,6 +127,15 @@ public:
         gc_get_context().all_ptrs.erase(gcptr_addr);
     }
 
+    static void invalidate_gcptr(const void* gcptr_addr) {
+        struct Layout { void* ptr; void* cb; };
+        auto* layout = reinterpret_cast<Layout*>(const_cast<void*>(gcptr_addr));
+        if (layout) {
+            layout->ptr = nullptr;
+            layout->cb = nullptr;
+        }
+    }
+
     [[nodiscard]] static int count_references(void* obj) {
 #ifdef GPTR_THREAD
         std::lock_guard<std::recursive_mutex> lock(gc_mutex());
@@ -260,6 +269,7 @@ private:
             }
         }
         for (auto* addr : orphaned_ptrs) {
+            invalidate_gcptr(addr);
             ctx.all_ptrs.erase(addr);
         }
 
@@ -482,12 +492,20 @@ public:
 
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            DecayD* heap_d = nullptr;
+            ControlBlock* cb = nullptr;
+            try {
+                heap_d = new DecayD(std::move(deleter));
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                incref();
+                delete heap_d;
+                throw;
+            }
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);
