@@ -1637,6 +1637,59 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+TEST_F(GcPtrTest, Should_CleanUpAfterGcInProgressDeferral) {
+    Counted::counter = 0;
+
+    auto obj = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 1);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_FALSE(GcPtrBase::is_gc_in_progress());
+}
+
+#ifdef GPTR_THREAD
+TEST_F(GcPtrTest, Should_NotLeakWhenLastRefDroppedDuringGc) {
+    Counted::counter = 0;
+    std::atomic<bool> gc_started{false};
+    std::atomic<bool> gc_done{false};
+
+    std::thread gc_thread([&] {
+        gc_started = true;
+        GcPtrBase::collect();
+        gc_done = true;
+    });
+
+    while (!gc_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    {
+        auto ptr = make_gc<Counted>(42);
+        EXPECT_EQ(Counted::counter, 1);
+    }
+
+    gc_thread.join();
+    EXPECT_TRUE(gc_done.load());
+
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 0);
+}
+#endif
+
+TEST_F(GcPtrTest, Should_HandleResetDuringGcSimulation) {
+    Counted::counter = 0;
+
+    auto obj = make_gc<Counted>(1);
+    EXPECT_EQ(Counted::counter, 1);
+
+    GcPtrBase::collect();
+    EXPECT_EQ(Counted::counter, 1);
+
+    obj.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
