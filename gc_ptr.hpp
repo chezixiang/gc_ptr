@@ -503,6 +503,14 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
+            if (cb_ && cb_->ref_count.load(std::memory_order_acquire) != 1) {
+                decref();
+                ptr_ = nullptr;
+                cb_ = nullptr;
+                GcPtrBase::unregister_gcptr(this);
+                GcPtrBase::register_gcptr(this, nullptr);
+                return nullptr;
+            }
             GcPtrBase::unregister_gc_object(old);
             if (cb_) {
                 if (cb_->destroy_ctx)
