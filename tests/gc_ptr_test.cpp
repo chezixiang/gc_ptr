@@ -1280,9 +1280,16 @@ TEST_F(GcPtrTest, Collect_ExceptionSafety_GcInProgressReset) {
 
     EXPECT_FALSE(GcPtrBase::is_gc_in_progress());
 
+    // After a throwing deleter the GC must still have completed its
+    // cleanup bookkeeping for the garbage set: no stray objects remain
+    // tracked and subsequent collections run cleanly.
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 1u); // only `root`
+
     EXPECT_NO_THROW(GcPtrBase::collect());
 
-    delete cb;
+    // The library now fully cleans up garbage control blocks even when
+    // a deleter throws, so the test-owned `cb` has already been deleted
+    // by collect_core(); we must NOT delete it again here.
 }
 
 #ifdef GPTR_THREAD
@@ -1635,6 +1642,218 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
 
     cb->invoke_deleter(cb->object, cb->deleter_ctx);
     delete cb;
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for post-commit bugs found in the correctness audit.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A Deleter-like type that throws on the Nth constructor invocation.
+//
+// We use this to fail *exactly* at the move-construction into the
+// heap-allocated DecayD copy inside reset_with_deleter: that allocation
+// happens AFTER decref() in the old, buggy implementation, and BEFORE
+// decref() in the fixed code.
+struct IndexedThrowDeleter {
+    static inline std::atomic<int> ctor_count{0};
+    static inline int throw_on_idx = -1;
+
+    IndexedThrowDeleter() { maybe_throw(); }
+    IndexedThrowDeleter(const IndexedThrowDeleter&) { maybe_throw(); }
+    IndexedThrowDeleter(IndexedThrowDeleter&&) noexcept(false) { maybe_throw(); }
+
+    static void maybe_throw() {
+        const int idx = ctor_count.fetch_add(1);
+        if (idx == throw_on_idx)
+            throw std::runtime_error("IndexedThrowDeleter triggered");
+    }
+
+    template <typename T>
+    void operator()(T* p) const { delete p; }
+};
+
+} // namespace
+
+TEST_F(GcPtrTest, ResetWithDeleter_KeepsOldObject_WhenDeleterCtorThrows) {
+    // Reproduction for the pre-fix "decref before new-state allocation"
+    // bug:
+    //
+    //   (1) default-ctor of the local `d`           ctor idx 0  (no throw)
+    //   (2) pass-by-value copy into reset parameter idx 1        (no throw)
+    //   (3) move-ctor into the heap DecayD           idx 2       <- throw
+    //
+    // In buggy code decref() runs between (2) and (3), destroying the
+    // sole-owner pointee before the throw propagates.
+    Counted::counter = 0;
+    {
+        GcPtr<Counted> sole = make_gc<Counted>(7);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::count_references(sole.get()), 1);
+
+        auto* brand_new = new Counted(99);
+        IndexedThrowDeleter::ctor_count = 0;
+        IndexedThrowDeleter::throw_on_idx = 2;
+        IndexedThrowDeleter d;
+
+        EXPECT_THROW(
+            sole.reset_with_deleter(brand_new, d, sizeof(Counted)),
+            std::runtime_error);
+
+        IndexedThrowDeleter::throw_on_idx = -1;
+
+        // The owned Counted(7) must still be alive because the throwing
+        // reset must behave as if it never happened.
+        EXPECT_TRUE(sole);
+        EXPECT_EQ(sole->value, 7);
+        EXPECT_EQ(GcPtrBase::count_references(sole.get()), 1);
+        EXPECT_EQ(Counted::counter, 2); // sole + brand_new still on heap
+
+        delete brand_new;
+        EXPECT_EQ(Counted::counter, 1);
+
+        sole.reset();
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, ResetWithDeleter_SharedObject_NotPrematurelyDestroyed_OnThrow) {
+    // Concrete sibling-pointer scenario: two GcPtrs share one object.
+    // If a reset() on sibling A throws during new-state allocation we
+    // must NOT have decremented A's ref so far that sibling B's later
+    // destruction destroys the object while A still references it.
+    Counted::counter = 0;
+    auto shared = make_gc<Counted>(11);
+    {
+        GcPtr<Counted> siblingA(shared);
+        GcPtr<Counted> siblingB(shared);
+        EXPECT_EQ(GcPtrBase::count_references(shared.get()), 3);
+        EXPECT_EQ(Counted::counter, 1);
+
+        auto* raw2 = new Counted(22);
+        IndexedThrowDeleter::ctor_count = 0;
+        IndexedThrowDeleter::throw_on_idx = 2;
+        IndexedThrowDeleter d;
+        EXPECT_THROW(
+            siblingA.reset_with_deleter(raw2, d, sizeof(Counted)),
+            std::runtime_error);
+        IndexedThrowDeleter::throw_on_idx = -1;
+
+        EXPECT_EQ(GcPtrBase::count_references(shared.get()), 3);
+        EXPECT_EQ(siblingA->value, 11);
+        EXPECT_EQ(siblingB->value, 11);
+        EXPECT_EQ(Counted::counter, 2);
+
+        // Destroy sibling B: refcount drops from 3 -> 2.
+        siblingB.reset();
+        EXPECT_EQ(GcPtrBase::count_references(shared.get()), 2);
+        EXPECT_EQ(Counted::counter, 2);
+
+        // Destroy sibling A: refcount drops from 2 -> 1.
+        siblingA.reset();
+        EXPECT_EQ(GcPtrBase::count_references(shared.get()), 1);
+        EXPECT_EQ(Counted::counter, 2);
+
+        delete raw2;
+        EXPECT_EQ(Counted::counter, 1);
+    }
+    shared.reset();
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+TEST_F(GcPtrTest, Collect_FreesAllGarbage_WhenFirstDeleterThrows) {
+    // Before the fix: collect_core removed garbage objects from
+    // gc_objects/all_ptrs and then deleted them in a plain loop that
+    // aborted on the first throwing deleter. Remaining garbage CBs and
+    // their deleter contexts leaked permanently.
+    struct Obj { int id; };
+    std::atomic<int> destroyed{0};
+
+    auto make_registered = [&](int id, bool throw_in_dtor) {
+        auto* raw = new Obj{id};
+        auto* cb = new ControlBlock(
+            raw, sizeof(Obj),
+            [](void* obj, void* ctx) {
+                auto* d = static_cast<std::pair<std::atomic<int>*, bool>*>(ctx);
+                d->first->fetch_add(1);
+                delete static_cast<Obj*>(obj);
+                if (d->second)
+                    throw std::runtime_error("simulated deleter failure");
+            },
+            new std::pair<std::atomic<int>*, bool>(&destroyed, throw_in_dtor),
+            [](void* ctx) {
+                delete static_cast<std::pair<std::atomic<int>*, bool>*>(ctx);
+            });
+        GcPtrBase::register_gc_object(raw, sizeof(Obj), cb);
+    };
+
+    // 5 garbage objects; one of them has a throwing deleter.
+    make_registered(1, false);
+    make_registered(2, true);  // throws -> must not stop cleanup
+    make_registered(3, false);
+    make_registered(4, false);
+    make_registered(5, false);
+
+    const std::size_t tracked_before = GcPtrBase::gc_object_count();
+    EXPECT_EQ(tracked_before, 5u);
+
+    EXPECT_THROW(GcPtrBase::collect(), std::runtime_error);
+
+    // All 5 objects + contexts must have been deleted; no leaks, no
+    // stray bookkeeping.
+    EXPECT_EQ(destroyed.load(), 5);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+    // GC state is healthy: subsequent collect works.
+    EXPECT_FALSE(GcPtrBase::is_gc_in_progress());
+    EXPECT_NO_THROW(GcPtrBase::collect());
+}
+
+TEST_F(GcPtrTest, Collect_LaterDeleterThrow_DoesNotLeakEarlierObjects) {
+    // Reverse order: throwing deleter is last. Ensures loop body still
+    // performs final deallocate phase for earlier items regardless.
+    struct Obj { int id; };
+    struct Ctx {
+        std::atomic<int>* destroyed;
+        std::atomic<int>* ctx_destroyed;
+        bool throw_after_delete;
+        int id;
+    };
+    std::atomic<int> destroyed{0};
+    std::atomic<int> ctx_destroyed{0};
+
+    auto make_registered = [&](int id, bool throw_in_dtor) {
+        auto* raw = new Obj{id};
+        auto* ctx = new Ctx{&destroyed, &ctx_destroyed, throw_in_dtor, id};
+        auto* cb = new ControlBlock(
+            raw, sizeof(Obj),
+            [](void* obj, void* ctx) {
+                auto* c = static_cast<Ctx*>(ctx);
+                c->destroyed->fetch_add(1);
+                delete static_cast<Obj*>(obj);
+                if (c->throw_after_delete)
+                    throw std::runtime_error("simulated last deleter failure");
+            },
+            ctx,
+            [](void* ctx) {
+                auto* c = static_cast<Ctx*>(ctx);
+                c->ctx_destroyed->fetch_add(1);
+                delete c;
+            });
+        GcPtrBase::register_gc_object(raw, sizeof(Obj), cb);
+    };
+
+    make_registered(1, false);
+    make_registered(2, false);
+    make_registered(3, true); // throws last
+
+    EXPECT_THROW(GcPtrBase::collect(), std::runtime_error);
+
+    EXPECT_EQ(destroyed.load(), 3);
+    EXPECT_EQ(ctx_destroyed.load(), 3);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
 }
 
 int main(int argc, char **argv) {

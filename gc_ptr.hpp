@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <new>
@@ -264,20 +265,34 @@ private:
         }
 
         std::vector<ControlBlock*> to_delete;
+        std::exception_ptr first_ex;
         for (auto* cb : garbage) {
             int expected = 1;
             if (!cb->ref_count.compare_exchange_strong(expected, 0,
                     std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
-            if (cb->invoke_deleter)
-                cb->invoke_deleter(cb->object, cb->deleter_ctx);
-            if (cb->destroy_ctx)
-                cb->destroy_ctx(cb->deleter_ctx);
+            try {
+                if (cb->invoke_deleter)
+                    cb->invoke_deleter(cb->object, cb->deleter_ctx);
+            } catch (...) {
+                if (!first_ex)
+                    first_ex = std::current_exception();
+            }
+            try {
+                if (cb->destroy_ctx)
+                    cb->destroy_ctx(cb->deleter_ctx);
+            } catch (...) {
+                if (!first_ex)
+                    first_ex = std::current_exception();
+            }
             to_delete.push_back(cb);
         }
         for (auto* cb : to_delete) {
             delete cb;
         }
+
+        if (first_ex)
+            std::rethrow_exception(first_ex);
     }
 
     static void mark_reachable(void* obj, GcContext& ctx, std::set<void*>& marked) {
@@ -468,29 +483,58 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
+        // Build the new ControlBlock *before* releasing the current object
+        // so that any allocation exception leaves *this completely unchanged
+        // (strong exception safety instead of leaked ref-count state).
+        ControlBlock* new_cb = nullptr;
+        if (new_ptr) {
+            using DecayD = std::decay_t<Deleter>;
+            DecayD* heap_d = nullptr;
+            try {
+                heap_d = new DecayD(std::move(deleter));
+            } catch (...) {
+                // Object already owned by caller; we hold no responsibility
+                // for new_ptr since no registration occurred.
+                throw;
+            }
+
+            try {
+                new_cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                delete heap_d;
+                throw;
+            }
+        }
+
+        // Registration must follow the same duplicate check and bookkeeping.
         if (new_ptr) {
 #ifdef GPTR_THREAD
             std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
+                // Roll back the newly allocated control block + deleter so
+                // that nothing leaks on duplicate registration.
+                if (new_cb) {
+                    if (new_cb->destroy_ctx)
+                        new_cb->destroy_ctx(new_cb->deleter_ctx);
+                    delete new_cb;
+                }
                 throw std::runtime_error("Pointer already registered with GC");
             }
         }
 
+        // From this point onward, state changes must not throw.
         decref();
 
         if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
-            cb_ = cb;
+            cb_ = new_cb;
             ptr_ = new_ptr;
-            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
+            GcPtrBase::register_gc_object(new_ptr, real_size, new_cb);
         } else {
             cb_ = nullptr;
             ptr_ = nullptr;
