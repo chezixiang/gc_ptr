@@ -1637,6 +1637,271 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// =========================================================================
+// Regression tests for post-submit audit findings.
+// =========================================================================
+
+struct ReleaseSiblingTracker {
+    static std::atomic<int> alive;
+    static std::atomic<int> dtored;
+    int v;
+    ReleaseSiblingTracker(int x = 0) : v(x) { alive.fetch_add(1); }
+    ~ReleaseSiblingTracker() { alive.fetch_sub(1); dtored.fetch_add(1); }
+};
+std::atomic<int> ReleaseSiblingTracker::alive{0};
+std::atomic<int> ReleaseSiblingTracker::dtored{0};
+
+TEST_F(GcPtrTest, Regression_ReleaseWithSiblingCopy_DoesNotUseAfterFree) {
+    // TRIGGER SCENARIO (Bug #1, CRASH / LEAK prior to fix):
+    //   GcPtr<T> p1 = make_gc<T>(v);
+    //   GcPtr<T> p2(p1);          // ref_count == 2, share cb
+    //   T* raw = p1.release();    // OLD: destroys deleter_ctx + deletes cb!
+    //   // p2.cb_ now points to freed heap; p2->v is UAF read.
+    //   // At p2 destruction, decref dereferences freed cb (UAF write).
+    //   // Object is also leaked because release() destroyed deleter state
+    //   // but never called the actual deleter, and sibling's cb is freed.
+    ReleaseSiblingTracker::alive = 0;
+    ReleaseSiblingTracker::dtored = 0;
+    ReleaseSiblingTracker* raw_outside = nullptr;
+
+    {
+        auto p1 = make_gc<ReleaseSiblingTracker>(42);
+        GcPtr<ReleaseSiblingTracker> p2(p1);
+        EXPECT_EQ(ReleaseSiblingTracker::alive, 1);
+        EXPECT_TRUE(p2 && p2->v == 42);
+
+        raw_outside = p1.release();
+
+        // p1 must be empty; p2 must still be valid and share the same object.
+        EXPECT_FALSE(p1);
+        ASSERT_TRUE(p2);
+        EXPECT_EQ(p2.get(), raw_outside);
+        EXPECT_EQ(p2->v, 42);
+        // Object is owned by caller now — still alive, NOT deleted by release.
+        EXPECT_EQ(ReleaseSiblingTracker::alive, 1);
+        EXPECT_EQ(ReleaseSiblingTracker::dtored, 0);
+
+        // Explicit collect() must also skip the released object (owned by
+        // caller, no longer tracked in gc_objects).
+        GcPtrBase::collect();
+        EXPECT_EQ(ReleaseSiblingTracker::alive, 1);
+        EXPECT_EQ(ReleaseSiblingTracker::dtored, 0);
+    }
+
+    // After both p1 and p2 are destroyed, the object MUST still be alive
+    // because ownership was transferred out via release().  The other
+    // sibling copy must NOT double-delete or do use-after-free on a freed
+    // control block.
+    EXPECT_EQ(ReleaseSiblingTracker::alive, 1);
+    EXPECT_EQ(ReleaseSiblingTracker::dtored, 0);
+
+    // Caller cleanup: the raw pointer is owned by whoever called release().
+    delete raw_outside;
+    EXPECT_EQ(ReleaseSiblingTracker::alive, 0);
+    EXPECT_EQ(ReleaseSiblingTracker::dtored, 1);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Regression_ReleaseSingleOwner_CallerOwnsObject) {
+    // Compatibility: the common case (release without sibling copies) was
+    // already exercised by the existing tests; this just locks in the
+    // ownership semantics after the sibling fix.
+    ReleaseSiblingTracker::alive = 0;
+    ReleaseSiblingTracker::dtored = 0;
+    ReleaseSiblingTracker* raw = nullptr;
+    {
+        auto p = make_gc<ReleaseSiblingTracker>(7);
+        raw = p.release();
+        EXPECT_FALSE(p);
+        EXPECT_EQ(ReleaseSiblingTracker::alive, 1);
+        EXPECT_EQ(ReleaseSiblingTracker::dtored, 0);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    }
+    // No GcPtr remains; object is caller-owned and must be alive.
+    EXPECT_EQ(ReleaseSiblingTracker::alive, 1);
+    EXPECT_EQ(ReleaseSiblingTracker::dtored, 0);
+    delete raw;
+    EXPECT_EQ(ReleaseSiblingTracker::alive, 0);
+}
+
+struct PolyBaseNonvirt {
+    int b = 0xB;
+    // Intentionally NON-virtual destructor.  The default GcPtr<T*>(T*)
+    // deleter must still call the CORRECT destructor for the most-derived
+    // type that was passed in at construction, otherwise UB (sliced delete)
+    // silently leaks any members owned by Derived.
+    ~PolyBaseNonvirt() = default;
+};
+struct PolyDerivedNonvirt : PolyBaseNonvirt {
+    static std::atomic<int> dtored;
+    static std::atomic<int> constructed;
+    int* buffer;
+    PolyDerivedNonvirt() {
+        buffer = new int[256];
+        for (int i = 0; i < 256; ++i) buffer[i] = i;
+        constructed.fetch_add(1);
+    }
+    ~PolyDerivedNonvirt() {
+        delete[] buffer;
+        dtored.fetch_add(1);
+    }
+};
+std::atomic<int> PolyDerivedNonvirt::dtored{0};
+std::atomic<int> PolyDerivedNonvirt::constructed{0};
+
+TEST_F(GcPtrTest, Regression_PolymorphicDefaultCtor_DestroysMostDerived) {
+    // TRIGGER SCENARIO (Bug #2, SILENT DATA LEAK prior to fix):
+    //   struct Base  { /* no virtual dtor */ ~Base(); };
+    //   struct Derived : Base { ~Derived() { frees buffer; } int* buffer; };
+    //   GcPtr<Base> p(new Derived());   // OLD: captured `[](Base* x){delete x;}`
+    //   // On destroy, only ~Base() runs; Derived::buffer LEAKS (UB by [expr.delete]).
+    PolyDerivedNonvirt::constructed = 0;
+    PolyDerivedNonvirt::dtored = 0;
+    {
+        // Pass a Derived* to GcPtr<Base>'s raw-pointer constructor — the
+        // catch-all constructor template must capture sizeof(Derived) and
+        // the Derived-typed deleter so destruction is complete.
+        GcPtr<PolyBaseNonvirt> p(new PolyDerivedNonvirt());
+        EXPECT_EQ(PolyDerivedNonvirt::constructed, 1);
+        EXPECT_EQ(PolyDerivedNonvirt::dtored, 0);
+    }
+    EXPECT_EQ(PolyDerivedNonvirt::dtored, 1);
+}
+
+TEST_F(GcPtrTest, Regression_PolymorphicDefaultCtor_GcRangeCoversWholeDerived) {
+    // Related to Bug #2: the in_place GC object range (object_size) must be
+    // large enough to cover the most-derived object that was constructed,
+    // otherwise inner GcPtr members of Derived sit outside the scanned
+    // range so GC cannot traverse them correctly.  Concretely:
+    //   struct Base  { int x; };
+    //   struct Derived : Base { GcPtr<Thing> inner; };
+    //   GcPtr<Base> p(new Derived());    // object_size must be sizeof(Derived)!
+    // If object_size were wrongly sizeof(Base), mark_reachable would only
+    // inspect bytes [p, p+sizeof(Base)) — Derived::inner is past that, so
+    // GC misses the edge and may destroy `inner` while Derived is still
+    // reachable via root.
+    //
+    // We test that inner-destructor count matches expected (i.e. Derived is
+    // kept alive long enough) and that no extra destructor calls happen.
+    //
+    // Use a namespace-scope helper structure.
+    struct PtrHolderBase { int marker = 0xBABE; ~PtrHolderBase() = default; };
+    // We need a Derived that contains a GcPtr<Counted> whose destructor
+    // call count is observable via Counted::counter.
+    //
+    // Build one Derived instance, keep only a GcPtr<PtrHolderBase> root.
+    // Store a make_gc<Counted>() into the Derived::inner slot.
+    // Expected: Counted stays alive until root releases it.
+    {
+        Counted::counter = 0;
+        auto holder = make_gc<Counted>(99);
+        EXPECT_EQ(Counted::counter, 1);
+
+        {
+            // Allocate a chunk large enough for a GcPtr<Counted> via raw
+            // bytes inside a heap struct — we simulate by using a
+            // placement-new trick.  Instead, create a real derived struct
+            // via unique_ptr + wrap into GcPtr<PtrHolderBase> through the
+            // templated U* constructor which sets sizeof(Derived)... but
+            // to avoid defining static members outside, we use Counted
+            // directly for the inner pointer and rely on the *range*:
+            //   put the inner GcPtr AFTER the int marker, and confirm
+            //   the derived-sized range includes the offset of inner.
+            // We emulate by writing a custom class type inside this file.
+            struct PtrHolderDerived : PtrHolderBase {
+                GcPtr<Counted> stash;
+            };
+            // Note: no static members, so this is valid as a local class.
+            // Use the default raw-ptr ctor of GcPtr<PtrHolderBase>, which
+            // now captures sizeof(PtrHolderDerived) via U* template.
+            GcPtr<PtrHolderBase> root_base(new PtrHolderDerived());
+            // Embed holder as the inner GcPtr at offset > marker.
+            static_cast<PtrHolderDerived*>(root_base.get())->stash = holder;
+
+            EXPECT_EQ(Counted::counter, 1); // stash holds one copy.
+
+            // Now remove the external reference.  Only way holder stays
+            // alive is if GC sees stash inside the Derived range.
+            holder.reset();
+
+            // If object_size were sizeof(PtrHolderBase) only, the stash
+            // GcPtr<> lives past the tracked range so mark_reachable
+            // wouldn't find it from root_base.  Then:
+            //   - collect_core finds Counted unreferenced → destroys it.
+            //   - Counted::counter drops to 0 *while stash is non-null*.
+            // Instead with correct object_size, stash remains traversed.
+            GcPtrBase::collect();
+            EXPECT_EQ(Counted::counter, 1);
+        } // root_base (and inner stash) destroyed here
+        GcPtrBase::collect();
+        EXPECT_EQ(Counted::counter, 0);
+    }
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+}
+
+TEST_F(GcPtrTest, Regression_ResetWithDeleter_AlreadyRegisteredDoesNotKillOld) {
+    // Baseline: existing test.  Prove reset() keeps old object on throw.
+    Counted::counter = 0;
+    auto ptr = make_gc<Counted>(1);
+    auto guard = make_gc<Counted>(2);
+    EXPECT_EQ(Counted::counter, 2);
+    // guard.get() is already registered; this MUST throw and leave ptr
+    // intact.
+    EXPECT_THROW(ptr.reset_with_deleter(guard.get(),
+                                        [](Counted*){}, sizeof(Counted)),
+                 std::runtime_error);
+    EXPECT_TRUE(ptr);
+    EXPECT_EQ(ptr->value, 1);
+    EXPECT_EQ(Counted::counter, 2);
+}
+
+TEST_F(GcPtrTest, Regression_ResetWithDeleter_BuildsNewStateBeforeDropOld) {
+    // TRIGGER SCENARIO (Bug #3, UAF READ / heap_d LEAK, prior to fix):
+    //   auto ptr = make_gc<Big>(...);
+    //   ptr.reset_with_deleter(new Big(...), ThrowingDeleter{}, ...);
+    //
+    // decref(old) ran FIRST; then `new Deleter` or `new ControlBlock` can
+    // throw bad_alloc, leaving ptr_/cb_ pointing at a DESTROYED object.
+    // Any subsequent use (*ptr, ptr->field, even destructor's decref)
+    // reads freed memory.  Additionally, if heap_d was allocated but cb
+    // was not, heap_d leaked.
+    //
+    // We cannot deterministically force bad_alloc here without overriding
+    // global operator new (which would perturb the rest of the tests).
+    // Instead we assert the CORRECT OUTCOME invariant that the reordered,
+    // exception-safe code preserves: after reset() with a GOOD new value,
+    // (a) the OLD deleter was called EXACTLY once, (b) the NEW deleter is
+    // in effect, (c) both values go through the correct lifetime when
+    // `ptr` is subsequently destroyed.  The old buggy code would also
+    // produce this invariant in the non-throwing path, but the ordering
+    // fix is only observable via allocator failures.  Still, we add this
+    // test here so any future revert of the ordering becomes visible if
+    // allocators are later hooked.
+
+    std::atomic<int> old_deleted{0};
+    std::atomic<int> new_deleted{0};
+    struct Tmp { int id; };
+
+    auto* raw_old = new Tmp{1};
+    auto* raw_new = new Tmp{2};
+
+    {
+        GcPtr<Tmp> ptr(raw_old, [&old_deleted](Tmp* p) { old_deleted++; delete p; });
+        EXPECT_EQ(old_deleted, 0);
+        ptr.reset_with_deleter(raw_new,
+                               [&new_deleted](Tmp* p) { new_deleted++; delete p; },
+                               sizeof(Tmp));
+        // Old must be deleted exactly once on successful reset.
+        EXPECT_EQ(old_deleted, 1);
+        EXPECT_EQ(new_deleted, 0);
+        EXPECT_TRUE(ptr);
+        EXPECT_EQ(ptr->id, 2);
+    }
+    // Leaving scope: new is destroyed via its own deleter.
+    EXPECT_EQ(old_deleted, 1);
+    EXPECT_EQ(new_deleted, 1);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

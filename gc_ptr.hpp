@@ -21,6 +21,7 @@
 
 struct ControlBlock {
     std::atomic<int> ref_count;
+    std::atomic<bool> released;  // true after GcPtr::release(): skip object deleter
     void* object;
     std::size_t object_size;
 
@@ -30,7 +31,7 @@ struct ControlBlock {
 
     ControlBlock(void* obj, std::size_t sz,
                  void (*del)(void*, void*), void* dctx, void (*dd)(void*))
-        : ref_count(1), object(obj), object_size(sz),
+        : ref_count(1), released(false), object(obj), object_size(sz),
           invoke_deleter(del), deleter_ctx(dctx), destroy_ctx(dd) {}
 };
 
@@ -269,7 +270,13 @@ private:
             if (!cb->ref_count.compare_exchange_strong(expected, 0,
                     std::memory_order_acq_rel, std::memory_order_acquire))
                 continue;
-            if (cb->invoke_deleter)
+            // If release() transferred ownership out, the object is no
+            // longer ours to destroy.  Still clean up the deleter context
+            // and ControlBlock.  (The object was already removed from
+            // gc_objects by release() itself, so erase above is a no-op.)
+            const bool was_released =
+                cb->released.load(std::memory_order_acquire);
+            if (!was_released && cb->invoke_deleter)
                 cb->invoke_deleter(cb->object, cb->deleter_ctx);
             if (cb->destroy_ctx)
                 cb->destroy_ctx(cb->deleter_ctx);
@@ -405,6 +412,19 @@ public:
     explicit GcPtr(T* p)
         : GcPtr(p, [](T* ptr) { delete ptr; }, sizeof(T)) {}
 
+    // Catch-all constructor for U-derived pointers (U != T): capture the
+    // dynamic (most-derived) type's deleter and size so that
+    // `GcPtr<Base>(new Derived)` does not slice when destroying, and the GC
+    // range scanner covers the entire most-derived object.
+    template <typename U,
+              typename = std::enable_if_t<
+                  !std::is_same_v<std::decay_t<U>, T> &&
+                  std::is_convertible_v<U*, T*>>>
+    explicit GcPtr(U* p) : GcPtr(
+        static_cast<T*>(p),
+        [](T* tp) { delete static_cast<U*>(tp); },
+        sizeof(U)) {}
+
     GcPtr(const GcPtr& other) : ptr_(other.ptr_), cb_(other.cb_) {
         incref();
         GcPtrBase::register_gcptr(this, cb_);
@@ -468,6 +488,7 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
+        // Pre-condition: new_ptr (if non-null) must not already be managed.
         if (new_ptr) {
 #ifdef GPTR_THREAD
             std::lock_guard<std::recursive_mutex> lock(gc_mutex());
@@ -478,41 +499,80 @@ public:
             }
         }
 
-        decref();
+        ControlBlock* new_cb = nullptr;
+        void* new_deleter_ctx = nullptr;
 
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
-            cb_ = cb;
-            ptr_ = new_ptr;
-            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
-        } else {
-            cb_ = nullptr;
-            ptr_ = nullptr;
+            DecayD* heap_d = nullptr;
+            // Construct state atomically: do NOT decref the old object
+            // until the new control block is fully built.  This keeps the
+            // GcPtr valid if any allocation throws.
+            try {
+                heap_d = new DecayD(std::move(deleter));
+            } catch (...) {
+                throw;
+            }
+            try {
+                new_cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+                new_deleter_ctx = heap_d;
+            } catch (...) {
+                // ControlBlock allocation failed; the heap deleter is not
+                // yet owned by anything else.  Free it to avoid leaking.
+                delete heap_d;
+                throw;
+            }
         }
 
+        // Now that the new state is fully built, swap it in safely.
+        decref();
+        cb_ = new_cb;
+        ptr_ = new_ptr;
+        if (new_ptr) {
+#ifdef GPTR_THREAD
+            // If the precondition check above grabbed the mutex on a
+            // separate lock, grab it again here.  Using recursive_mutex so
+            // nested locks are safe; here they are sequential so just
+            // re-lock for the registration step.
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
+            GcPtrBase::register_gc_object(new_ptr, real_size, new_cb);
+        }
         GcPtrBase::unregister_gcptr(this);
         GcPtrBase::register_gcptr(this, cb_);
+        (void)new_deleter_ctx;
     }
 
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
             GcPtrBase::unregister_gc_object(old);
-            if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
-            }
+            ControlBlock* cb = cb_;
             ptr_ = nullptr;
             cb_ = nullptr;
             GcPtrBase::unregister_gcptr(this);
             GcPtrBase::register_gcptr(this, nullptr);
+            if (cb) {
+                // Mark released: sibling GcPtrs that share this cb (from a
+                // prior copy/move) must not delete the object when they
+                // decref, because ownership has been transferred to the
+                // caller of release().  Similarly, collect_core must not
+                // invoke the object deleter.
+                cb->released.store(true, std::memory_order_release);
+
+                // Drop our ref.  If we were the last owner, clean up the
+                // control block and the deleter context (but NOT the
+                // object — that is now owned by the caller).
+                if (cb->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (cb->destroy_ctx)
+                        cb->destroy_ctx(cb->deleter_ctx);
+                    delete cb;
+                }
+            }
         }
         return old;
     }
@@ -596,11 +656,17 @@ private:
                 ptr_ = nullptr;
                 return;
             }
-            if (cb_->invoke_deleter)
+            // If the object was released() to caller ownership, do NOT call
+            // the object deleter.  Still clean up the deleter context and
+            // the control block itself.
+            const bool was_released =
+                cb_->released.load(std::memory_order_acquire);
+            if (!was_released && cb_->invoke_deleter)
                 cb_->invoke_deleter(cb_->object, cb_->deleter_ctx);
             if (cb_->destroy_ctx)
                 cb_->destroy_ctx(cb_->deleter_ctx);
-            GcPtrBase::unregister_gc_object(cb_->object);
+            if (!was_released)
+                GcPtrBase::unregister_gc_object(cb_->object);
             delete cb_;
             cb_ = nullptr;
             ptr_ = nullptr;
