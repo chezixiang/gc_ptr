@@ -456,12 +456,28 @@ TEST_F(GcPtrTest, Should_HandleManualGcObjectRegistration) {
     int* raw = new int(100);
     bool deleted = false;
 
-    GcPtrBase::register_gc_object(raw, sizeof(int), nullptr);
+    // A valid manual registration must provide a non-null ControlBlock.
+    // (Passing nullptr was previously accepted but caused a NULL dereference
+    // inside rebuild_ranges on any subsequent range scan.)
+    auto* cb = new ControlBlock(
+        raw, sizeof(int),
+        [](void* obj, void* ctx) {
+            delete static_cast<int*>(obj);
+            *static_cast<bool*>(ctx) = true;
+        },
+        &deleted, nullptr);
+
+    GcPtrBase::register_gc_object(raw, sizeof(int), cb);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
 
     GcPtrBase::unregister_gc_object(raw);
     EXPECT_FALSE(deleted);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
 
+    // Cleanup the control block directly; object still owned by raw scope.
+    delete cb;
     delete raw;
+    EXPECT_FALSE(deleted);
 }
 
 struct PolymorphicBase {
@@ -1635,6 +1651,81 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
 
     cb->invoke_deleter(cb->object, cb->deleter_ctx);
     delete cb;
+}
+
+// ---------------------------------------------------------------------------
+// Regression: register_gc_object() must reject a null ControlBlock*.
+// Previously a null cb was stored and later dereferenced in rebuild_ranges,
+// producing a NULL-pointer SEGV during any subsequent range scan.
+TEST_F(GcPtrTest, Should_RejectNullControlBlockInRegisterGcObject) {
+    int stack_obj = 0;
+    EXPECT_THROW(
+        GcPtrBase::register_gc_object(&stack_obj, sizeof(stack_obj), nullptr),
+        std::invalid_argument);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+
+    // Sanity check that is_within_any_gc_object continues to work after
+    // an attempted null-cb registration (no crash, no stale entries).
+    EXPECT_FALSE(GcPtrBase::is_within_any_gc_object(&stack_obj));
+}
+
+// ---------------------------------------------------------------------------
+// Regression: release() on a GcPtr that shares its ControlBlock with at
+// least one other GcPtr copy must NOT destroy the shared cb (that would be
+// a use-after-free when the other copy later decrefs). Additionally, after
+// release the returned raw pointer must stay fully owned by the caller:
+// destroying the remaining copy must NOT invoke the payload deleter.
+TEST_F(GcPtrTest, Should_ReleaseSharedRefWithoutUseAfterFree) {
+    // Use Counted (existing static counter) to avoid local-class static data.
+    Counted::counter = 0;
+
+    auto p1 = make_gc<Counted>(77);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(p1.get()), 1);
+
+    GcPtr<Counted> p2(p1);        // ref_count == 2
+    EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+
+    Counted* raw = p1.release();  // must NOT delete cb; p2 still holds it
+    EXPECT_FALSE(p1);
+    EXPECT_TRUE(p2);
+    EXPECT_EQ(Counted::counter, 1);
+
+    // p2 still refers to the object via a live cb (no dangling cb).
+    EXPECT_EQ(p2.get(), raw);
+    EXPECT_EQ(p2->value, 77);
+
+    // Destroy p2. Because release() was called on the sibling, the shared
+    // ControlBlock must NOT invoke the payload deleter anymore (caller owns
+    // raw). Otherwise raw would be double-freed.
+    p2.reset();
+
+    // Caller now fully owns `raw` -- still alive.
+    EXPECT_EQ(Counted::counter, 1);
+
+    delete raw;
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: release() on the sole remaining GcPtr must still leave the
+// caller-owned payload alive and deallocate the ControlBlock + deleter ctx.
+TEST_F(GcPtrTest, Should_ReleaseLastRefCorrectlyFreesCbNotObject) {
+    Counted::counter = 0;
+    Counted* raw = nullptr;
+    {
+        auto sole = make_gc<Counted>(7);
+        EXPECT_EQ(Counted::counter, 1);
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 1u);
+        raw = sole.release();
+        // sole went out of scope immediately after release; cb & gc registry
+        // cleaned up but payload lives.
+        EXPECT_EQ(Counted::counter, 1);
+    }
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    delete raw;
+    EXPECT_EQ(Counted::counter, 0);
 }
 
 int main(int argc, char **argv) {

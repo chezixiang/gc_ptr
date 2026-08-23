@@ -99,6 +99,8 @@ public:
 #ifdef GPTR_THREAD
         std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
+        if (!cb)
+            throw std::invalid_argument("register_gc_object: ControlBlock* must not be null");
         auto& ctx = gc_get_context();
         ctx.gc_objects.emplace(obj, cb);
         ctx.ranges_dirty = true;
@@ -199,6 +201,8 @@ private:
     static void rebuild_ranges(GcContext& ctx) {
         ctx.ranges.clear();
         for (const auto& [addr, cb] : ctx.gc_objects) {
+            if (!cb)
+                continue;   // defensive: skip entries with null control block
             auto begin = static_cast<const char*>(addr);
             ctx.ranges.emplace_back(begin, begin + cb->object_size);
         }
@@ -503,11 +507,52 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
+            // Do NOT destroy the payload object itself: the caller takes
+            // ownership via the returned raw pointer. However other GcPtr
+            // copies may still share *cb_ and their decref() would invoke
+            // the deleter on `old`, freeing it out from under the caller.
+            // Therefore we atomically null out invoke_deleter on the shared
+            // cb so any subsequent decref path on THIS control block skips
+            // payload destruction (destroy_ctx still runs to free the
+            // deleter's bookkeeping memory). Ref-count accounting then
+            // mirrors decref semantics: if we are the last GcPtr we free
+            // the cb itself; otherwise just decrement.
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
             GcPtrBase::unregister_gc_object(old);
+
             if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+                // Prevent any future deleter invocation on the payload.
+                cb_->invoke_deleter = nullptr;
+
+                int rc = cb_->ref_count.load(std::memory_order_acquire);
+                for (;;) {
+                    if (rc > 1) {
+                        // Other GcPtr references remain: just drop our claim
+                        // and let them own (and eventually free) the cb
+                        // itself. The payload has been surrendered to the
+                        // caller; the shared cb won't delete it thanks to
+                        // the null invoke_deleter above.
+                        if (cb_->ref_count.compare_exchange_weak(
+                                rc, rc - 1,
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire))
+                            break;
+                    } else {
+                        // rc == 1: we are the last reference. Tear down
+                        // deleter context + cb (NOT the payload).
+                        if (cb_->ref_count.compare_exchange_weak(
+                                rc, 0,
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            if (cb_->destroy_ctx)
+                                cb_->destroy_ctx(cb_->deleter_ctx);
+                            delete cb_;
+                            break;
+                        }
+                    }
+                }
             }
             ptr_ = nullptr;
             cb_ = nullptr;
