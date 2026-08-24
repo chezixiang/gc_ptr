@@ -468,10 +468,10 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
-        if (new_ptr) {
 #ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
+        if (new_ptr) {
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
                 throw std::runtime_error("Pointer already registered with GC");
@@ -503,11 +503,26 @@ public:
     [[nodiscard]] T* release() {
         T* old = ptr_;
         if (old) {
-            GcPtrBase::unregister_gc_object(old);
+#ifdef GPTR_THREAD
+            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+#endif
             if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+                // Drop our reference. Only destroy shared structures if we are
+                // the last owner. Otherwise other GcPtr instances still use
+                // the same ControlBlock and GC tracking entries.
+                int old_count = cb_->ref_count.fetch_sub(
+                    1, std::memory_order_acq_rel);
+                if (old_count == 1) {
+                    // Last reference: untrack object from GC and clean up
+                    // ControlBlock, but do NOT invoke the object deleter —
+                    // the caller now owns the raw pointer.
+                    GcPtrBase::unregister_gc_object(old);
+                    if (cb_->destroy_ctx)
+                        cb_->destroy_ctx(cb_->deleter_ctx);
+                    delete cb_;
+                }
+                // else: other GcPtrs hold references. We only drop ours.
+                // The object/cb remain tracked and valid for other owners.
             }
             ptr_ = nullptr;
             cb_ = nullptr;

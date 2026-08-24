@@ -1637,6 +1637,136 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// --------- Bug #1 regression: release() with shared references ---------
+// release() MUST NOT destroy the shared ControlBlock or unregister the
+// object from GC when other GcPtr instances still hold references to it.
+// Before fix: this caused heap-use-after-free on cb_->ref_count when the
+// remaining owners were copied/destroyed (ASan confirmed UAF write).
+
+struct ReleaseSharedTracked {
+    static std::atomic<int> counter;
+    int value;
+    ReleaseSharedTracked() : value(0) { counter++; }
+    explicit ReleaseSharedTracked(int v) : value(v) { counter++; }
+    ~ReleaseSharedTracked() { counter--; }
+};
+std::atomic<int> ReleaseSharedTracked::counter{0};
+
+TEST_F(GcPtrTest, Should_ReleaseSharedRef_WithoutCorruptingControlBlock) {
+    ReleaseSharedTracked::counter = 0;
+    {
+        auto p1 = make_gc<ReleaseSharedTracked>(42);
+        {
+            auto p2 = p1;
+            EXPECT_EQ(ReleaseSharedTracked::counter, 1);
+            EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+
+            // Detach p2 via release(). Since p1 still holds a ref, the
+            // ControlBlock and GC tracking MUST remain intact.
+            ReleaseSharedTracked* raw = p2.release();
+            EXPECT_FALSE(p2);
+            EXPECT_EQ(raw->value, 42);
+            // raw remains valid only while p1 (or other refs) exist.
+            // Caller must NOT delete raw in the shared-ref case.
+
+            EXPECT_EQ(GcPtrBase::count_references(p1.get()), 1);
+
+            // Copying p1 must NOT be a use-after-free (was broken before fix).
+            auto p3 = p1;
+            EXPECT_EQ(GcPtrBase::count_references(p1.get()), 2);
+            EXPECT_EQ(p3->value, 42);
+            EXPECT_EQ(ReleaseSharedTracked::counter, 1);
+        } // p3 destroyed, p2 is already null.
+
+        EXPECT_EQ(ReleaseSharedTracked::counter, 1);
+        EXPECT_EQ(p1->value, 42);
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 1);
+    } // p1 destroyed — object deleted exactly once.
+
+    EXPECT_EQ(ReleaseSharedTracked::counter, 0);
+}
+
+TEST_F(GcPtrTest, Should_ReleaseSoleRef_TransferOwnershipToCaller) {
+    ReleaseSharedTracked::counter = 0;
+    ReleaseSharedTracked* raw = nullptr;
+    {
+        auto ptr = make_gc<ReleaseSharedTracked>(123);
+        EXPECT_EQ(ReleaseSharedTracked::counter, 1);
+        raw = ptr.release();
+        EXPECT_FALSE(ptr);
+        // After sole release: object untracked, caller owns raw.
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    }
+    EXPECT_EQ(ReleaseSharedTracked::counter, 1); // object still alive via raw
+    EXPECT_EQ(raw->value, 123);
+    delete raw;
+    EXPECT_EQ(ReleaseSharedTracked::counter, 0);
+}
+
+// --------- Bug #2 regression: reset_with_deleter atomic check+register ---------
+// In GPTR_THREAD mode, reset()'s duplicate-pointer check and the subsequent
+// registration of that same pointer MUST occur under a single lock. Otherwise
+// a TOCTOU race allows two threads to both pass the check, then both register
+// the same raw pointer, leading to two different ControlBlocks that both claim
+// ownership of the same memory → DOUBLE FREE on destruction.
+
+#ifdef GPTR_THREAD
+TEST_F(GcPtrTest, Should_NotDoubleRegister_WhenConcurrentResetSamePointer) {
+    constexpr int kIters = 200;
+    constexpr int kThreads = 4;
+
+    for (int iter = 0; iter < kIters; ++iter) {
+        // Pre-collect to avoid GC cleanup mid-iteration masking the issue.
+        GcPtrBase::collect();
+
+        int* shared_raw = new int(iter);
+        std::atomic<int> success_count{0};
+        std::atomic<int> throw_count{0};
+
+        // Per-thread GcPtrs (each thread owns its own slot).
+        auto slots = std::make_unique<std::vector<GcPtr<int>>[]>(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            slots[t].reserve(1);
+        }
+
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t] {
+                try {
+                    slots[t].emplace_back(); // null
+                    slots[t][0].reset(shared_raw);
+                    success_count.fetch_add(1, std::memory_order_relaxed);
+                } catch (const std::runtime_error&) {
+                    // Expected: exactly kThreads-1 threads get this.
+                    throw_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+
+        // Exactly 1 successful registration + kThreads-1 throws.
+        EXPECT_EQ(success_count.load() + throw_count.load(), kThreads)
+            << "iter=" << iter;
+        EXPECT_EQ(success_count.load(), 1)
+            << "iter=" << iter << ": duplicate pointer race: "
+            << success_count.load() << " threads successfully registered the "
+            << "same raw pointer (should be exactly 1). This would cause a "
+            << "DOUBLE FREE if undetected.";
+
+        // If we got exactly one success, the object is destroyed exactly once
+        // when the winning GcPtr slot is destroyed. The raw pointer must not
+        // be double-freed.
+        slots.reset(); // destroy all GcPtr slots.
+
+        // No further access to shared_raw; the winning GcPtr deleted it.
+        // If the race happened, ASan would have already reported double-free
+        // above.
+        EXPECT_EQ(GcPtrBase::gc_object_count(), 0u) << "iter=" << iter;
+    }
+}
+#endif // GPTR_THREAD
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
