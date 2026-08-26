@@ -5,12 +5,70 @@
 #include <set>
 #include <unordered_set>
 #include <vector>
+#include <array>
+#include <cstdlib>
 #ifdef GPTR_THREAD
 #include <thread>
+#include <mutex>
 #endif
 #define GC_PTR_EXPOSE_INTERNALS
 #define GC_PTR_IMPLEMENTATION
 #include "../gc_ptr.hpp"
+
+// ---------- Global operator new hooks for injecting bad_alloc ----------
+// These overrides allow tests to trigger std::bad_alloc at a specific
+// allocation count, which simulates memory-exhaustion scenarios to
+// exercise exception-safety paths.
+
+namespace {
+std::atomic<int>  g_alloc_throw_enabled{0};   // 0 = off, 1 = on
+std::atomic<int>  g_alloc_throw_counter{-1};  // decrements; throw when hits 0
+std::atomic<bool> g_alloc_in_override{false}; // reentrancy guard
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (g_alloc_throw_enabled.load(std::memory_order_acquire) == 1 &&
+        !g_alloc_in_override.exchange(true, std::memory_order_acq_rel)) {
+        int cnt = g_alloc_throw_counter.fetch_sub(1, std::memory_order_acq_rel);
+        g_alloc_in_override.store(false, std::memory_order_release);
+        if (cnt == 0) {
+            g_alloc_throw_enabled.store(0, std::memory_order_release);
+            throw std::bad_alloc();
+        }
+    }
+    void* p = std::malloc(size ? size : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+void operator delete(void* p) noexcept {
+    if (p) std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+void operator delete[](void* p) noexcept {
+    ::operator delete(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+
+namespace {
+struct ScopedAllocThrow {
+    explicit ScopedAllocThrow(int allocations_until_throw) {
+        g_alloc_throw_counter.store(allocations_until_throw,
+                                    std::memory_order_release);
+        g_alloc_throw_enabled.store(1, std::memory_order_release);
+    }
+    ~ScopedAllocThrow() {
+        g_alloc_throw_enabled.store(0, std::memory_order_release);
+        g_alloc_throw_counter.store(-1, std::memory_order_release);
+    }
+};
+}  // namespace
 
 namespace {
 
@@ -1635,6 +1693,166 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
 
     cb->invoke_deleter(cb->object, cb->deleter_ctx);
     delete cb;
+}
+
+// ---- Exception safety tests for reset_with_deleter ----
+// These use the global operator new hook (ScopedAllocThrow) to inject
+// std::bad_alloc at specific allocation counts, verifying the strong
+// exception-safety contract of reset_with_deleter.
+
+struct TrackedDeleterForHeapLeak {
+    static std::atomic<int> alive;
+    std::array<char, 128> payload{};
+    TrackedDeleterForHeapLeak() { alive.fetch_add(1, std::memory_order_relaxed); }
+    TrackedDeleterForHeapLeak(const TrackedDeleterForHeapLeak&) {
+        alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    TrackedDeleterForHeapLeak(TrackedDeleterForHeapLeak&&) noexcept {
+        alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~TrackedDeleterForHeapLeak() { alive.fetch_sub(1, std::memory_order_relaxed); }
+    void operator()(Counted* p) const { delete p; }
+};
+std::atomic<int> TrackedDeleterForHeapLeak::alive{0};
+
+TEST_F(GcPtrTest, ResetWithDeleter_PreservesRefCountOnDecayDAllocThrow) {
+    // CRITICAL BUG (fixed): When new DecayD throws AFTER decref(), ref_count
+    // is permanently lowered. This test triggers throw-at-N on the new DecayD
+    // allocation (which happens inside reset_with_deleter) and verifies the
+    // original shared object still has the correct reference count.
+    //
+    // Trigger scenario:
+    //  - shared1 + shared2 both own object A (ref_count == 2)
+    //  - Call shared1.reset_with_deleter(new_raw, tracked_deleter, size)
+    //  - Inside: duplicate-check passes → decref() ref_count becomes 1
+    //  - ...then new DecayD allocator throws std::bad_alloc
+    //  - BUG (pre-fix): ref_count stays at 1 but both pointers still own A
+    //  - Later destruction of shared2 deletes A; shared1 dtor is use-after-free.
+
+    Counted::counter = 0;
+    TrackedDeleterForHeapLeak::alive = 0;
+
+    auto shared1 = make_gc<Counted>(1);
+    GcPtr<Counted> shared2(shared1);
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(GcPtrBase::count_references(shared1.get()), 2);
+
+    Counted* new_raw = new Counted(99);
+    EXPECT_EQ(Counted::counter, 2);
+
+    // Sweep allocation-throw thresholds to hit the new DecayD / new ControlBlock
+    // allocation points inside reset_with_deleter.
+    //
+    // For each threshold K, we trigger throwing at the K-th dynamic allocation.
+    // Any thrown bad_alloc must leave ref_count == 2 (unchanged).
+    bool hit_any_throw = false;
+    for (int k = 0; k < 8; ++k) {
+        const int refs_before = GcPtrBase::count_references(shared1.get());
+        ASSERT_EQ(refs_before, 2) << "test precondition violated at k=" << k;
+        ASSERT_EQ(Counted::counter, 2);
+
+        Counted* try_raw = new Counted(k);
+        {
+            ScopedAllocThrow sat(k);
+            TrackedDeleterForHeapLeak d;
+            try {
+                shared1.reset_with_deleter(try_raw, d, sizeof(Counted));
+            } catch (const std::bad_alloc&) {
+                hit_any_throw = true;
+                // Strong guarantee: original state of shared1 preserved.
+                EXPECT_EQ(GcPtrBase::count_references(shared1.get()), refs_before)
+                    << "ref_count dropped after bad_alloc at threshold k=" << k
+                    << " → DOUBLE-FREE / USE-AFTER-FREE bug!";
+                EXPECT_TRUE(shared1) << "shared1 became unexpectedly null";
+                EXPECT_EQ(shared1->value, 1);
+                // The try_raw was not registered; we must free it ourselves.
+                delete try_raw;
+                goto continue_sweep;
+            } catch (const std::runtime_error& e) {
+                // Duplicate registration — harmless, not our target path.
+                delete try_raw;
+                goto continue_sweep;
+            }
+            // Normal (no-throw) path: reset actually succeeded.
+            // Restore shared1 to its original object for the next iteration.
+            shared1.reset();     // drop try_raw
+            shared1 = shared2;   // re-link to original shared object
+        }
+continue_sweep:;
+        EXPECT_EQ(TrackedDeleterForHeapLeak::alive.load(), 0)
+            << "TrackedDeleter heap-leaked at threshold k=" << k;
+        EXPECT_EQ(GcPtrBase::count_references(shared2.get()), 2)
+            << "shared2 ref_count corrupted at sweep k=" << k;
+    }
+
+    EXPECT_TRUE(hit_any_throw)
+        << "Sweep failed to trigger any bad_alloc (throwing mechanism broken)";
+
+    // Final correctness check: both pointers still alive; releasing both
+    // must deallocate the object exactly once.
+    EXPECT_EQ(Counted::counter, 2);  // original + new_raw from top of test
+    delete new_raw;
+    EXPECT_EQ(Counted::counter, 1);
+    shared1.reset();
+    EXPECT_EQ(Counted::counter, 1);  // shared2 still holds it
+    shared2.reset();
+    EXPECT_EQ(Counted::counter, 0);  // final destruction
+}
+
+TEST_F(GcPtrTest, ResetWithDeleter_NoTrackedDeleterLeakOnControlBlockThrow) {
+    // CRITICAL BUG (fixed): new DecayD succeeds, but subsequent new ControlBlock
+    // throws → heap_d (DecayD instance) leaked because reset_with_deleter
+    // lacked a try/catch around new ControlBlock.
+    //
+    // Strategy: wrap reset_with_deleter in ScopedAllocThrow with varying
+    // thresholds.  After every thrown bad_alloc we check
+    // TrackedDeleterForHeapLeak::alive == 0.  If the bug is present, one
+    // of the throws leaks the DecayD copy and alive > 0.
+
+    Counted::counter = 0;
+    TrackedDeleterForHeapLeak::alive = 0;
+
+    bool hit_throw_after_decayd = false;
+    for (int k = 0; k < 10; ++k) {
+        // Holder + its tracked deleter live in an inner scope so they are
+        // destroyed BEFORE we check alive == 0.  On a successful reset the
+        // deleter is owned by the ControlBlock and only released when the
+        // owning GcPtr is destroyed.
+        {
+            auto holder = make_gc<Counted>(1);
+            EXPECT_EQ(Counted::counter, 1);
+
+            Counted* try_raw = new Counted(k);
+            EXPECT_EQ(Counted::counter, 2);
+            ASSERT_EQ(TrackedDeleterForHeapLeak::alive.load(), 0);
+
+            {
+                ScopedAllocThrow sat(k);
+                TrackedDeleterForHeapLeak d;
+                try {
+                    holder.reset_with_deleter(try_raw, std::move(d), sizeof(Counted));
+                } catch (const std::bad_alloc&) {
+                    // With k >= 1 the operator-new counter already let the
+                    // DecayD allocation succeed, so we exercised the path
+                    // that must destroy heap_d on throw.
+                    if (k >= 1)
+                        hit_throw_after_decayd = true;
+                    delete try_raw;
+                } catch (const std::runtime_error&) {
+                    delete try_raw;
+                }
+            }
+        }
+        // After holder (and hence its ControlBlock + deleter) is destroyed:
+        EXPECT_EQ(TrackedDeleterForHeapLeak::alive.load(), 0)
+            << "TrackedDeleter leaked with throw threshold k=" << k;
+        EXPECT_GE(Counted::counter, 0);
+    }
+
+    // Sanity: we actually exercised the throw path that happens AFTER
+    // at least one DecayD copy is alive (stack deleter + maybe heap copy).
+    EXPECT_TRUE(hit_throw_after_decayd)
+        << "Sweep did not hit a post-DecayD throw path; mechanism may be off.";
 }
 
 int main(int argc, char **argv) {
