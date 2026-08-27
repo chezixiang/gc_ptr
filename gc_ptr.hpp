@@ -468,29 +468,57 @@ public:
         if (ptr_ == new_ptr && new_ptr != nullptr)
             return;
 
+        using DecayD = std::decay_t<Deleter>;
+        DecayD* heap_d = nullptr;
+        ControlBlock* new_cb = nullptr;
+
+        // ---- Phase 1: all throwing allocations BEFORE any state mutation ---
+        // This ensures that if any allocation throws, no part of the GcPtr
+        // state has been touched (no decref / no dangling cb_ / no leaks).
         if (new_ptr) {
+            heap_d = new DecayD(std::move(deleter));
+            try {
+                new_cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) {
+                        (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj));
+                    },
+                    heap_d,
+                    [](void* ctx) {
+                        delete static_cast<DecayD*>(ctx);
+                    });
+            } catch (...) {
+                // heap_d was allocated; ControlBlock allocation failed.
+                delete heap_d;
+                throw;
+            }
+        }
+
+        // ---- Phase 2: non-throwing (or throw-after-cleanup) state mutation --
 #ifdef GPTR_THREAD
-            std::lock_guard<std::recursive_mutex> lock(gc_mutex());
+        std::lock_guard<std::recursive_mutex> lock(gc_mutex());
 #endif
+        if (new_ptr) {
             auto& ctx = gc_get_context();
             if (ctx.gc_objects.find(new_ptr) != ctx.gc_objects.end()) {
+                // Pointer already registered elsewhere. Roll back Phase 1
+                // allocations before throwing.
+                if (new_cb) {
+                    if (new_cb->destroy_ctx)
+                        new_cb->destroy_ctx(new_cb->deleter_ctx);
+                    delete new_cb;
+                }
                 throw std::runtime_error("Pointer already registered with GC");
             }
         }
 
+        // From here on the success path is noexcept.
         decref();
 
         if (new_ptr) {
-            using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
-            cb_ = cb;
+            cb_ = new_cb;
             ptr_ = new_ptr;
-            GcPtrBase::register_gc_object(new_ptr, real_size, cb);
+            GcPtrBase::register_gc_object(new_ptr, real_size, new_cb);
         } else {
             cb_ = nullptr;
             ptr_ = nullptr;
@@ -505,9 +533,16 @@ public:
         if (old) {
             GcPtrBase::unregister_gc_object(old);
             if (cb_) {
-                if (cb_->destroy_ctx)
-                    cb_->destroy_ctx(cb_->deleter_ctx);
-                delete cb_;
+                // Release this GcPtr's reference. Destroy the ControlBlock only
+                // if this is the last reference; otherwise other GcPtrs still
+                // share it and must be able to access cb_ safely.
+                // Note: the object deleter is NEVER called here — release()
+                // surrenders the object to the caller without destroying it.
+                if (cb_->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (cb_->destroy_ctx)
+                        cb_->destroy_ctx(cb_->deleter_ctx);
+                    delete cb_;
+                }
             }
             ptr_ = nullptr;
             cb_ = nullptr;

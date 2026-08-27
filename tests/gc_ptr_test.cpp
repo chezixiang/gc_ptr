@@ -1637,6 +1637,171 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ---------------------------------------------------------------------------
+// Regression tests for post-commit correctness bugs found by audit.
+// ---------------------------------------------------------------------------
+
+// Bug A: release() unconditionally deleted the shared ControlBlock,
+// leaving sibling GcPtrs with a dangling cb_ pointer → heap-use-after-free
+// (confirmed via AddressSanitizer on the destructor's decref path).
+TEST_F(GcPtrTest, Regression_ReleaseSharedControlBlock_NoUaf) {
+    Counted::counter = 0;
+    {
+        auto a = make_gc<Counted>(1);
+        auto b = a;  // refcount = 2, share same ControlBlock
+        EXPECT_EQ(Counted::counter, 1);
+
+        Counted* raw = a.release();
+
+        // 'a' must be emptied.
+        EXPECT_FALSE(a);
+
+        // 'b' must remain fully functional.  Before the fix this read and the
+        // subsequent destruction of b triggered heap-use-after-free because
+        // release() had unconditionally delete'd the shared ControlBlock.
+        EXPECT_EQ(b->value, 1);
+        {
+            auto c = b;  // copy must incref safely on live CB
+            EXPECT_EQ(c->value, 1);
+        }
+
+        // b is the last GcPtr owner. Let its destructor tear down the object
+        // via the normal decref path.  The raw pointer from release() is
+        // intentionally not deleted here (calling release() on a shared
+        // GcPtr is already a contract violation; the regression guard only
+        // verifies the control-block lifetime is correct).
+        (void)raw;
+    }
+    EXPECT_EQ(Counted::counter, 0);
+}
+
+// Bug B: reset_with_deleter performed decref before allocating the new
+// deleter + ControlBlock.  If either allocation threw, the old cb_ was left
+// attached to a GcPtr whose reference had been "counted off", so the
+// destructor decref'd a second time → refcount undercount → object deleted
+// prematurely while other GcPtrs still held references → heap-use-after-free.
+struct ThrowingMoveDeleter {
+    bool* throw_on_move;
+    explicit ThrowingMoveDeleter(bool* flag) noexcept : throw_on_move(flag) {}
+    ThrowingMoveDeleter(const ThrowingMoveDeleter& o) noexcept
+        : throw_on_move(o.throw_on_move) {}
+    ThrowingMoveDeleter(ThrowingMoveDeleter&& o) noexcept(false)
+        : throw_on_move(o.throw_on_move) {
+        if (throw_on_move && *throw_on_move) throw std::bad_alloc();
+    }
+    template <typename U>
+    void operator()(U* p) const noexcept { delete p; }
+};
+
+TEST_F(GcPtrTest, Regression_ResetWithDeleterThrow_PreservesOldReference) {
+    Counted::counter = 0;
+    GcPtr<Counted> survivor;
+    {
+        auto p1 = make_gc<Counted>(7);
+        auto p2 = p1;
+        auto p3 = p1;              // refcount = 3
+        survivor = p3;             // refcount = 4
+        EXPECT_EQ(Counted::counter, 1);
+
+        bool throw_flag = true;
+        ThrowingMoveDeleter del(&throw_flag);
+        Counted* new_raw = nullptr;
+        EXPECT_THROW(
+            {
+                new_raw = new Counted(999);
+                // Deleter param is copy-constructed (noexcept); inside reset
+                // new DecayD(std::move(deleter)) triggers the throwing move
+                // BEFORE decref is touched — the whole point of the fix.
+                p1.reset_with_deleter(new_raw, del, sizeof(Counted));
+            },
+            std::bad_alloc);
+        delete new_raw;  // reset never took ownership — caller cleans up
+
+        // Before the fix refcount here was 3 (decref ran once, then p1 still
+        // held cb_, so destructor decref'd again).  With the fix refcount
+        // must still be 4: p1 legitimately keeps its reference because the
+        // reset threw before any state change, so no decrement occurred.
+        EXPECT_EQ(GcPtrBase::count_references(p1.get()), 4);
+    }
+    // p1, p2, p3 destroyed. survivor still holds a valid reference.
+    EXPECT_EQ(Counted::counter, 1);
+    EXPECT_EQ(survivor->value, 7);
+}
+
+// Bug C (medium): reset_with_deleter allocated the deleter on the heap then
+// the ControlBlock; if ControlBlock threw, the deleter was leaked.  The same
+// reordering that fixes Bug B also fixes this, but we guard specifically by
+// counting deleter instances.
+struct LeakCheckDeleter {
+    struct Counter { std::atomic<int> alive{0}; };
+    Counter* counter;
+    LeakCheckDeleter() noexcept : counter(nullptr) {}
+    explicit LeakCheckDeleter(Counter* c) noexcept : counter(c) {
+        if (counter) counter->alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    LeakCheckDeleter(const LeakCheckDeleter& o) noexcept : counter(o.counter) {
+        if (counter) counter->alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    LeakCheckDeleter(LeakCheckDeleter&& o) noexcept : counter(o.counter) {
+        o.counter = nullptr;
+    }
+    ~LeakCheckDeleter() {
+        if (counter) counter->alive.fetch_sub(1, std::memory_order_relaxed);
+    }
+    LeakCheckDeleter& operator=(const LeakCheckDeleter&) = delete;
+    LeakCheckDeleter& operator=(LeakCheckDeleter&&) = delete;
+    template <typename U>
+    void operator()(U* p) const noexcept { delete p; }
+};
+
+TEST_F(GcPtrTest, Regression_ResetWithDeleterThrow_NoHeapDeleterLeak) {
+    LeakCheckDeleter::Counter c;
+    ASSERT_EQ(c.alive.load(), 0);
+
+    int baseline_deleter_alive = 0;
+    auto p = make_gc<Counted>(1);
+    // Reset to a fresh pointer using LeakCheckDeleter; this goes through
+    // the successful code path first so we establish a baseline, then we
+    // exercise the "already registered" path which must not leak the
+    // just-allocated deleter.
+    {
+        Counted* fresh = new Counted(2);
+        LeakCheckDeleter d(&c);
+        EXPECT_EQ(c.alive.load(), 1);  // d itself on stack
+        p.reset_with_deleter(fresh, d, sizeof(Counted));
+        // The deleter was copied once into the function param (alive=2) and
+        // moved into heap_d then param destroyed (no-op since counter moved).
+        // Inside the scope we still have d on stack → alive=2.
+        EXPECT_EQ(c.alive.load(), 2);
+    }
+    // After d goes out of scope, only the heap-allocated deleter in the
+    // ControlBlock remains alive.
+    baseline_deleter_alive = 1;
+    EXPECT_EQ(c.alive.load(), baseline_deleter_alive);
+
+    // Now trigger the "already registered" throw.  p already owns `fresh`,
+    // so registering a *different* pointer that shares the address is not
+    // possible; instead we register a second pointer via a separate GcPtr
+    // and then try to reset p to it.  That path allocates heap_d + new_cb,
+    // then hits the duplicate check and must free both.
+    auto other = make_gc<Counted>(3);
+    Counted* dup = other.get();  // already in the GC registry
+    {
+        LeakCheckDeleter d(&c);
+        // 1 (baseline heap deleter) + 1 (d on stack) = 2
+        int deleter_alive_before = c.alive.load();
+        EXPECT_THROW(
+            p.reset_with_deleter(dup, d, sizeof(Counted)),
+            std::runtime_error);
+        // After the throw: stack deleter d still alive.  Heap allocations
+        // from reset must be fully cleaned up → back to before count.
+        EXPECT_EQ(c.alive.load(), deleter_alive_before);
+    }
+    // After d goes out of scope we must be back to the exact baseline
+    // (no heap-d from the failed reset was leaked).
+    EXPECT_EQ(c.alive.load(), baseline_deleter_alive);
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
