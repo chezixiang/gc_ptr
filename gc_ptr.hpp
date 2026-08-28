@@ -240,21 +240,59 @@ private:
             }
         }
 
-        std::vector<ControlBlock*> garbage;
-        for (auto it = ctx.gc_objects.begin(); it != ctx.gc_objects.end();) {
-            if (marked.count(it->first) == 0) {
-                garbage.push_back(it->second);
-                it = ctx.gc_objects.erase(it);
-                ctx.ranges_dirty = true;
-            } else {
-                ++it;
+        // Phase 1: Identify garbage candidates.
+        // IMPORTANT: Do NOT erase from gc_objects yet.  We must first confirm via
+        // the ref_count CAS that no concurrent external copy has bumped the
+        // reference count; otherwise an object with a live external GcPtr would
+        // be destroyed (use-after-free / crash) and its object would be lost
+        // from tracking, breaking future mark phases.
+        std::vector<ControlBlock*> garbage_candidates;
+        garbage_candidates.reserve(ctx.gc_objects.size());
+        for (const auto& [addr, cb] : ctx.gc_objects) {
+            if (marked.count(addr) == 0) {
+                garbage_candidates.push_back(cb);
             }
         }
 
-        std::set<ControlBlock*> garbage_set(garbage.begin(), garbage.end());
+        // Phase 2: For each candidate, atomically verify the ref_count is
+        // exactly 1 (the expected "only cycle-internal references" state for
+        // an unreachable cycle).  Only erase from gc_objects and destroy after
+        // a successful CAS.  If CAS fails, a concurrent copy has added an
+        // external reference -- leave the object tracked in gc_objects so it
+        // continues to be scanned by future collections.
+        std::set<ControlBlock*> successfully_collected;
+        std::vector<ControlBlock*> to_delete;
+        to_delete.reserve(garbage_candidates.size());
+
+        for (auto* cb : garbage_candidates) {
+            int expected = 1;
+            if (!cb->ref_count.compare_exchange_strong(expected, 0,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                // Concurrent GcPtr copy added an external ref; skip this one.
+                // Object remains in gc_objects, all_ptrs entries remain valid.
+                continue;
+            }
+
+            // CAS succeeded: safe to untrack and destroy.
+            ctx.gc_objects.erase(cb->object);
+            ctx.ranges_dirty = true;
+            successfully_collected.insert(cb);
+
+            if (cb->invoke_deleter)
+                cb->invoke_deleter(cb->object, cb->deleter_ctx);
+            if (cb->destroy_ctx)
+                cb->destroy_ctx(cb->deleter_ctx);
+            to_delete.push_back(cb);
+        }
+
+        // Phase 3: Clean orphan all_ptrs entries.
+        // Only entries whose CB was *actually* successfully collected (or
+        // stale entries whose object is no longer tracked) are removed.
+        // Inner GcPtr fields of destroyed objects already removed themselves
+        // via their destructors during invoke_deleter above.
         std::vector<const void*> orphaned_ptrs;
         for (const auto& [gcptr_addr, cb] : ctx.all_ptrs) {
-            if (!cb || garbage_set.count(cb) ||
+            if (!cb || successfully_collected.count(cb) ||
                 ctx.gc_objects.find(cb->object) == ctx.gc_objects.end()) {
                 orphaned_ptrs.push_back(gcptr_addr);
             }
@@ -263,18 +301,6 @@ private:
             ctx.all_ptrs.erase(addr);
         }
 
-        std::vector<ControlBlock*> to_delete;
-        for (auto* cb : garbage) {
-            int expected = 1;
-            if (!cb->ref_count.compare_exchange_strong(expected, 0,
-                    std::memory_order_acq_rel, std::memory_order_acquire))
-                continue;
-            if (cb->invoke_deleter)
-                cb->invoke_deleter(cb->object, cb->deleter_ctx);
-            if (cb->destroy_ctx)
-                cb->destroy_ctx(cb->deleter_ctx);
-            to_delete.push_back(cb);
-        }
         for (auto* cb : to_delete) {
             delete cb;
         }
@@ -482,12 +508,30 @@ public:
 
         if (new_ptr) {
             using DecayD = std::decay_t<Deleter>;
-            auto* heap_d = new DecayD(std::move(deleter));
-            auto* cb = new ControlBlock(
-                new_ptr, real_size,
-                [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
-                heap_d,
-                [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            DecayD* heap_d = nullptr;
+            ControlBlock* cb = nullptr;
+            try {
+                heap_d = new DecayD(std::move(deleter));
+                cb = new ControlBlock(
+                    new_ptr, real_size,
+                    [](void* obj, void* ctx) { (*static_cast<DecayD*>(ctx))(static_cast<T*>(obj)); },
+                    heap_d,
+                    [](void* ctx) { delete static_cast<DecayD*>(ctx); });
+            } catch (...) {
+                // FIX: if DecayD allocation succeeded but ControlBlock
+                // allocation threw, we must free heap_d to avoid a leak.
+                delete heap_d;
+                // If decref() destroyed our previous referent and
+                // unregistered `this`, restore the invariant by re-registering
+                // as null (equivalent to a default-constructed GcPtr).  When
+                // decref() only decremented without destroying (rc>1),
+                // cb_/ptr_ still hold the old valid pointers and the
+                // all_ptrs registration is still in place, so do nothing.
+                if (!cb_) {
+                    GcPtrBase::register_gcptr(this, nullptr);
+                }
+                throw;
+            }
             cb_ = cb;
             ptr_ = new_ptr;
             GcPtrBase::register_gc_object(new_ptr, real_size, cb);

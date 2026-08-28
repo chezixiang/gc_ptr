@@ -1637,6 +1637,268 @@ TEST_F(GcPtrTest, Should_HandleDirectControlBlockConstruction) {
     delete cb;
 }
 
+// ============================================================================
+//  Targeted regression tests for defects found during the correctness audit.
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+//  Test #1 : collect_core – objects with CAS-failed ref_count must stay
+//             tracked in gc_objects (prevents use-after-free / crash).
+// ---------------------------------------------------------------------------
+TEST_F(GcPtrTest,
+       CollectCore_ConcurrentIncrefCASSkip_RetainsTrackedObject) {
+    // Concrete trigger scenario (Bug #1):
+    //   A cyclic group of GC objects has NO external root pointers visible to
+    //   the mark phase because a concurrent thread has copied a GcPtr out of
+    //   the cycle (calling incref() → ref_count += 1) but its
+    //   register_gcptr() call is still BLOCKED on the GC mutex which
+    //   collect() holds.  The pre-fix implementation erased ALL unmarked
+    //   candidates from gc_objects BEFORE the ref_count CAS.  During garbage
+    //   processing, member-destructor side effects decremented the bumped
+    //   ref_count back to exactly 1, making the CAS succeed -- the object was
+    //   destroyed while a live GcPtr (the blocked one) still referenced it.
+    //
+    // Deterministic simulation:
+    //   1. Build a 2-node cycle (no external handles → pure cycle-internal
+    //      refs of 1 each).
+    //   2. Artificially bump each ref_count to 2 to mimic the "unregistered
+    //      external incref" that a concurrent copy produces.
+    //   3. Run collect() — CAS(1→0) must fail for each.
+    //   4. ASSERT objects remain in gc_objects and are NOT destroyed.
+    //   5. Restore ref_counts to 1 and re-collect — cycle must be reclaimed.
+
+    Node::counter = 0;
+
+    // Step 1 – build cycle A ↔ B via outer handles.
+    auto outer_A = make_gc<Node>();
+    auto outer_B = make_gc<Node>();
+    outer_A->next = outer_B;   // B.ref_count += 1   (inner A->next)
+    outer_B->next = outer_A;   // A.ref_count += 1   (inner B->next)
+    void* const A_addr = outer_A.get();
+    void* const B_addr = outer_B.get();
+
+    // Current ref_counts: A = 2 (outer_A + inner_B->next)
+    //                     B = 2 (outer_B + inner_A->next)
+    ASSERT_EQ(GcPtrBase::count_references(A_addr), 2);
+    ASSERT_EQ(GcPtrBase::count_references(B_addr), 2);
+    ASSERT_EQ(Node::counter, 2);
+
+    // Drop outer references.  Now only cycle-internal refs remain:
+    //   A.ref_count = 1, B.ref_count = 1.
+    outer_A.reset();
+    outer_B.reset();
+    ASSERT_EQ(GcPtrBase::count_references(A_addr), 1);
+    ASSERT_EQ(GcPtrBase::count_references(B_addr), 1);
+    ASSERT_EQ(GcPtrBase::gc_object_count(), 2u);
+
+    // Step 2 – simulate "external incref happened, registration blocked".
+    // Access the ControlBlocks via the public GcContext::gc_objects map.
+    auto& ctx = gc_get_context();
+    auto itA = ctx.gc_objects.find(A_addr);
+    auto itB = ctx.gc_objects.find(B_addr);
+    ASSERT_NE(itA, ctx.gc_objects.end());
+    ASSERT_NE(itB, ctx.gc_objects.end());
+    ControlBlock* cb_A = itA->second;
+    ControlBlock* cb_B = itB->second;
+
+    cb_A->ref_count.store(2, std::memory_order_relaxed);
+    cb_B->ref_count.store(2, std::memory_order_relaxed);
+
+    // Step 3 – run collect: mark phase finds no roots, both are candidates;
+    // CAS from 1→0 fails because ref_count == 2 for both.
+    GcPtrBase::collect();
+
+    // Step 4 – critical assertions: objects must remain tracked AND alive.
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 2u)
+        << "CAS-failed garbage candidates must NOT be erased from gc_objects. "
+           "Premature erase causes use-after-free when a concurrent external "
+           "GcPtr still references the object.";
+    EXPECT_TRUE(GcPtrBase::is_within_any_gc_object(A_addr));
+    EXPECT_TRUE(GcPtrBase::is_within_any_gc_object(B_addr));
+    EXPECT_EQ(Node::counter, 2)
+        << "CAS-failed objects must NOT be destroyed.";
+
+    // Step 5 – restore cycle-only ref_counts (simulate the external copy
+    // finally decrementing its reference without destroying).
+    cb_A->ref_count.store(1, std::memory_order_relaxed);
+    cb_B->ref_count.store(1, std::memory_order_relaxed);
+
+    // Step 6 – collect should now correctly reclaim the orphaned cycle.
+    GcPtrBase::collect();
+    EXPECT_EQ(GcPtrBase::gc_object_count(), 0u);
+    EXPECT_EQ(Node::counter, 0);
+}
+
+// ---------------------------------------------------------------------------
+//  Test #2 : reset_with_deleter – deleter context must not leak when the
+//             ControlBlock allocation throws bad_alloc.
+//
+//  Approach: temporarily instrument global ::operator new with a
+//  per-allocation sequence counter and a configurable "fail on Nth alloc"
+//  trigger.  This lets us deterministically simulate bad_alloc on the 2nd
+//  allocation performed inside reset_with_deleter (which is ControlBlock),
+//  AFTER the deleter-context allocation has succeeded.  We then confirm the
+//  deleter's destructor was called exactly once, proving heap_d was freed.
+// ---------------------------------------------------------------------------
+static std::atomic<int>  g_instr_alloc_seq{0};
+static std::atomic<int>  g_instr_fail_at{-1};   // -1 => never fail
+static std::atomic<bool> g_instr_enabled{false};
+
+[[nodiscard]] static inline bool instr_is_active() noexcept {
+    return g_instr_enabled.load(std::memory_order_relaxed);
+}
+
+// These replace the default global allocator for the entire test binary.
+// When instrumentation is OFF they forward directly to malloc/free; when
+// active, each allocation gets a sequence number and optionally throws
+// bad_alloc when the sequence matches g_instr_fail_at.
+
+void* operator new(std::size_t size) {
+    if (size == 0) size = 1;
+    if (!instr_is_active()) {
+        void* p = std::malloc(size);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+    const int seq = ++g_instr_alloc_seq;
+    void* p = std::malloc(size);
+    if (!p) { --g_instr_alloc_seq; throw std::bad_alloc(); }
+    if (g_instr_fail_at.load(std::memory_order_relaxed) == seq) {
+        std::free(p);
+        --g_instr_alloc_seq;
+        throw std::bad_alloc();
+    }
+    return p;
+}
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+void operator delete[](void* p) noexcept {
+    ::operator delete(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+    ::operator delete(p);
+}
+
+// RAII sentry: activates instrumentation on construction, restores on
+// destruction.  Keeps other tests free from side effects.
+struct AllocInstrScope {
+    AllocInstrScope() {
+        g_instr_alloc_seq.store(0);
+        g_instr_fail_at.store(-1);
+        g_instr_enabled.store(true);
+    }
+    explicit AllocInstrScope(int fail_at) {
+        g_instr_alloc_seq.store(0);
+        g_instr_fail_at.store(fail_at);
+        g_instr_enabled.store(true);
+    }
+    ~AllocInstrScope() {
+        g_instr_enabled.store(false);
+        g_instr_fail_at.store(-1);
+        g_instr_alloc_seq.store(0);
+    }
+    AllocInstrScope(const AllocInstrScope&) = delete;
+    AllocInstrScope& operator=(const AllocInstrScope&) = delete;
+};
+
+struct LeakCheckDeleter {
+    // Lifetime counter: net == 0 confirms every construction had a matching
+    // destruction (i.e. no leak of the deleter context).
+    static std::atomic<int> net_alive;
+    LeakCheckDeleter() { net_alive.fetch_add(1, std::memory_order_relaxed); }
+    LeakCheckDeleter(const LeakCheckDeleter&) {
+        net_alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    LeakCheckDeleter(LeakCheckDeleter&&) noexcept {
+        net_alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~LeakCheckDeleter() {
+        net_alive.fetch_sub(1, std::memory_order_relaxed);
+    }
+    void operator()(int* p) const noexcept { delete p; }
+};
+std::atomic<int> LeakCheckDeleter::net_alive{0};
+
+TEST_F(GcPtrTest,
+       ResetWithDeleter_ControlBlockThrows_DeleterContextIsNotLeaked) {
+    // Concrete trigger scenario (Bug #2):
+    //   Inside reset_with_deleter, after decref() releases the old referent,
+    //   the method allocates the deleter context (heap_d = new DecayD(...))
+    //   and then allocates the ControlBlock.  Prior to the fix, if
+    //   `new ControlBlock` threw std::bad_alloc, heap_d was leaked (no
+    //   matching delete).  The constructor path (GcPtr(p, del, sz)) already
+    //   wrapped the pair in a try/catch; reset_with_deleter now mirrors it.
+    //
+    // Reproduction:
+    //   - Install allocation instrumentation set to FAIL on the 2nd
+    //     allocation that occurs during the reset_with_deleter call.
+    //     The 1st is heap_d (succeeds), the 2nd is ControlBlock (throws).
+    //   - Catch the expected bad_alloc.
+    //   - Verify LeakCheckDeleter::net_alive is back to 0: deleter context
+    //     was constructed and then properly destroyed → no leak.
+
+    LeakCheckDeleter::net_alive.store(0);
+    {
+        auto ptr = make_gc<int>(42);         // prior referent (independent)
+
+        int* new_raw = new int(99);
+        LeakCheckDeleter del;               // net_alive = +1 (stack instance)
+        ASSERT_EQ(LeakCheckDeleter::net_alive.load(), 1);
+
+        // Enable instrumentation configured to fail on allocation #2.
+        // Sequence of allocations inside reset_with_deleter(new_ptr, del, sz):
+        //   #1 new DecayD(std::move(del))   – heap_d (LeakCheckDeleter move)
+        //   #2 new ControlBlock(...)        – target for injected failure
+        {
+            AllocInstrScope instr(/*fail_on_alloc=*/2);
+
+            EXPECT_THROW(
+                ptr.reset_with_deleter(new_raw, std::move(del), sizeof(int)),
+                std::bad_alloc
+            );
+        }
+        // After the scope: instrumentation disabled; deleter on stack (del)
+        // is still alive; the moved deleter (heap_d) must have been deleted.
+
+        // LeakCheckDeleter::net_alive should equal exactly 1: the stack
+        // object `del` that was moved-from (move ctor increments; moved-from
+        // object is later destroyed at scope end).
+        //
+        // Specifically:
+        //   · del: stack constructed (+1)       → alive here (1)
+        //   · heap_d: move constructed (+1)     → then deleted in catch (-1)
+        //   Net after exception: still 1, no leak.
+        EXPECT_EQ(LeakCheckDeleter::net_alive.load(), 1)
+            << "LeakCheckDeleter::net_alive must be 1 (only the stack `del` "
+               "instance); the heap_d copy from the move into reset must be "
+               "destroyed.  Net > 1 means the fix is missing: heap_d was "
+               "leaked because ControlBlock allocation threw without the "
+               "try/catch cleanup in reset_with_deleter.";
+
+        // The GcPtr `ptr` must now be in a valid (empty) state, because
+        // decref() released the prior referent and the catch block
+        // re-registered `this` as null.
+        EXPECT_FALSE(ptr)
+            << "After a failed reset_with_deleter the GcPtr must be empty "
+               "(or still valid if rc>1 held the old referent); in no case "
+               "may the all_ptrs registration be left dangling.";
+
+        // Cleanup `new_raw` which never got adopted.
+        delete new_raw;
+    }
+    // All stack deleters destroyed now.
+    EXPECT_EQ(LeakCheckDeleter::net_alive.load(), 0)
+        << "Sanity check: every LeakCheckDeleter construction is balanced "
+           "by a destruction; no residual leak from the test harness.";
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
